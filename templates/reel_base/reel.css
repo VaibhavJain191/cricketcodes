@@ -1,0 +1,265 @@
+/* ==========================================================================
+   CRICKET IG STUDIO — 1080x1920 REEL LAYOUT & KINETIC CAPTIONS
+   ========================================================================== */
+
+.progress-rail {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 10px;
+  background: rgba(255, 255, 255, 0.08);
+  z-index: 80;
+}
+
+.progress-fill {
+  width: 100%;
+  height: 100%;
+  background: linear-gradient(90deg, #96E200 0%, var(--accent-lime) 70%, #E7FFA0 100%);
+  transform-origin: left center;
+  transform: scaleX(0);
+  box-shadow: 0 0 22px rgba(184, 255, 0, 0.55);
+}
+
+/* Decorative Broadcast Diagonal Beams */
+.diagonal-accent {
+  position: absolute;
+  width: 720px;
+  height: 6px;
+  background: linear-gradient(90deg, transparent 0%, rgba(184, 255, 0, 0.45) 50%, transparent 100%);
+  transform: rotate(-16deg);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.diagonal-top {
+  top: 250px;
+  left: -120px;
+  opacity: 0.45;
+}
+
+.diagonal-bottom {
+  bottom: 390px;
+  right: -140px;
+  opacity: 0.35;
+}
+
+/* Header */
+.reel-header {
+  position: absolute;
+  top: 86px;
+  left: var(--safe-x);
+  right: 180px;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 14px;
+}
+
+.header-meta {
+  font-family: var(--font-body);
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+/* Scene Stage */
+.scene-stage {
+  position: absolute;
+  top: 250px;
+  left: var(--safe-x);
+  right: var(--safe-x);
+  bottom: 430px;
+  z-index: 20;
+}
+
+.scene {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 28px;
+  opacity: 0;
+  visibility: hidden;
+}
+
+.eyebrow {
+  font-family: var(--font-body);
+  font-size: 24px;
+  font-weight: 800;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--accent-lime);
+}
+
+.hero-headline {
+  font-size: 118px;
+  font-weight: 800;
+  line-height: 0.9;
+  color: var(--text-primary);
+  text-shadow: 0 10px 42px rgba(0, 0, 0, 0.55);
+}
+
+.section-headline {
+  font-size: 92px;
+  font-weight: 800;
+  line-height: 0.94;
+  color: var(--text-primary);
+}
+
+.lime-divider {
+  width: 240px;
+  height: 10px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-lime);
+  box-shadow: var(--accent-lime-glow);
+  transform-origin: left center;
+}
+
+.hero-subline {
+  font-size: 40px;
+  font-weight: 600;
+  line-height: 1.28;
+  color: var(--text-secondary);
+  max-width: 900px;
+}
+
+/* Story Card */
+.story-card {
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+  padding: 44px;
+}
+
+.story-copy {
+  font-size: 42px;
+  font-weight: 600;
+  line-height: 1.32;
+  color: var(--text-primary);
+}
+
+.source-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+/* Stat Stack */
+.stats-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  width: 100%;
+}
+
+.stat-card-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.stat-top-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 24px;
+}
+
+.stat-pct-tag {
+  font-family: var(--font-display);
+  font-size: 42px;
+  font-weight: 700;
+  color: var(--accent-lime);
+  letter-spacing: 0.04em;
+}
+
+/* Outro / Debate Card */
+.outro-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 34px;
+  padding: 44px;
+}
+
+.debate-text {
+  font-size: 44px;
+  font-weight: 700;
+  line-height: 1.28;
+  color: var(--text-primary);
+}
+
+.cta-pill {
+  padding: 18px 34px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-lime);
+  color: var(--bg-navy-deep);
+  font-size: 38px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  box-shadow: var(--accent-lime-glow);
+}
+
+.source-footer {
+  font-size: 22px;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+}
+
+/* Kinetic Word-by-Word Captions Dock */
+.captions-dock {
+  position: absolute;
+  left: var(--safe-x);
+  right: var(--safe-x);
+  bottom: 150px;
+  min-height: 210px;
+  z-index: 45;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 36px;
+  border-radius: var(--radius-lg);
+  background: rgba(6, 9, 19, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.55);
+}
+
+.caption-line {
+  position: absolute;
+  inset: 28px 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.caption-group {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  align-content: center;
+  gap: 10px 18px;
+  opacity: 0;
+  visibility: hidden;
+  text-align: center;
+}
+
+.caption-word {
+  display: inline-block;
+  font-size: 62px;
+  font-weight: 800;
+  line-height: 1.02;
+  color: rgba(255, 255, 255, 0.42);
+  letter-spacing: 0.02em;
+  transform-origin: center bottom;
+}

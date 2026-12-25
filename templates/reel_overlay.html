@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1080, height=1920, initial-scale=1.0" />
+  <title>Cricket IG Studio — Reel Overlay (@cricketcodes)</title>
+  <link rel="stylesheet" href="../brand/theme.css" />
+  <style>
+    :root {
+      --top-margin: 185px;
+      --bottom-margin: 410px;
+      --side-pad: 48px;
+      --right-ui-clear: 185px;
+    }
+
+    html,
+    body {
+      width: 1080px;
+      height: 1920px;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: transparent !important;
+    }
+
+    .overlay-canvas {
+      position: relative;
+      width: 1080px;
+      height: 1920px;
+      background: transparent;
+      overflow: hidden;
+    }
+
+    /* Top-left compact tag pill (anchored at y = REEL_TOP_MARGIN, x = 48px) */
+    .overlay-top-badge {
+      position: absolute;
+      top: var(--top-margin);
+      left: var(--side-pad);
+      height: 60px;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 22px;
+      border-radius: 999px;
+      background: rgba(10, 15, 30, 0.86);
+      border: 1.5px solid rgba(184, 255, 0, 0.65);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      color: var(--accent-lime);
+      font-family: var(--font-display);
+      font-size: 26px;
+      font-weight: 800;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48);
+    }
+
+    .overlay-badge-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--accent-lime);
+      box-shadow: 0 0 12px rgba(184, 255, 0, 0.85);
+    }
+
+    /* Top-right compact brand logo (anchored at y = REEL_TOP_MARGIN, right = 48px) */
+    .overlay-logo {
+      position: absolute;
+      top: var(--top-margin);
+      right: var(--side-pad);
+      width: 80px;
+      height: 80px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 18px;
+      background: rgba(10, 15, 30, 0.88);
+      border: 1.5px solid rgba(184, 255, 0, 0.60);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.50);
+      padding: 8px;
+    }
+
+    .overlay-logo img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+
+    /* Unified raised, right-cleared card (x: 48..895 px, bottom y2 = 1920 - REEL_BOTTOM_MARGIN) */
+    .overlay-card {
+      position: absolute;
+      left: var(--side-pad);
+      right: var(--right-ui-clear);
+      bottom: var(--bottom-margin);
+      padding: 22px 28px 18px 28px;
+      border-radius: 22px;
+      background: rgba(10, 15, 30, 0.88);
+      border: 1.5px solid rgba(184, 255, 0, 0.58);
+      border-left: 7px solid var(--accent-lime);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.62);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .overlay-headline {
+      margin: 0;
+      font-family: var(--font-display);
+      font-size: 48px;
+      font-weight: 800;
+      line-height: 1.04;
+      letter-spacing: 0.015em;
+      text-transform: uppercase;
+      color: var(--text-primary);
+      text-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .overlay-card-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding-top: 12px;
+      border-top: 1px solid rgba(255, 255, 255, 0.16);
+    }
+
+    .overlay-credit {
+      color: rgba(255, 255, 255, 0.90);
+      font-family: var(--font-body);
+      font-size: 21px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .overlay-handle {
+      flex-shrink: 0;
+      font-family: var(--font-display);
+      font-size: 26px;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      color: var(--accent-lime);
+      text-transform: lowercase;
+      white-space: nowrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="overlay-canvas">
+    <div id="box-tag" class="overlay-top-badge">
+      <span class="overlay-badge-dot"></span>
+      <span id="overlay-badge-text">CRICKET HIGHLIGHT</span>
+    </div>
+
+    <div id="box-logo" class="overlay-logo">
+      <img id="brand-logo" src="../brand/logo.png" alt="Brand logo" />
+    </div>
+
+    <div id="box-card" class="overlay-card">
+      <h1 id="overlay-headline" class="overlay-headline">HEADLINE</h1>
+      <div class="overlay-card-footer">
+        <span id="overlay-credit" class="overlay-credit">Credit: Source</span>
+        <span id="overlay-handle" class="overlay-handle">@cricketcodes</span>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,15 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Generated media, caches, state & logs
+output/
+
+# Python / Node artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+node_modules/

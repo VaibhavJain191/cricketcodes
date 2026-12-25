@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1080, height=1350, initial-scale=1.0" />
+  <title>Cricket IG Studio — Static Post Card</title>
+  <link rel="stylesheet" href="../brand/theme.css" />
+  <style>
+    html,
+    body {
+      width: 1080px;
+      height: 1350px;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: var(--bg-navy);
+    }
+
+    .post-canvas {
+      position: relative;
+      width: 1080px;
+      height: 1350px;
+      overflow: hidden;
+      background:
+        radial-gradient(ellipse 900px 640px at 80% 15%, rgba(184, 255, 0, 0.20) 0%, transparent 65%),
+        linear-gradient(165deg, #101A36 0%, var(--bg-navy) 55%, var(--bg-navy-deep) 100%);
+    }
+
+    .post-bg-image {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center 20%;
+      filter: contrast(1.06) saturate(1.08) brightness(0.76);
+    }
+
+    .post-overlay-gradient {
+      position: absolute;
+      inset: 0;
+      background:
+        linear-gradient(
+          180deg,
+          rgba(10, 15, 30, 0.72) 0%,
+          rgba(10, 15, 30, 0.22) 32%,
+          rgba(10, 15, 30, 0.62) 60%,
+          rgba(6, 9, 19, 0.96) 100%
+        ),
+        radial-gradient(ellipse 760px 520px at 85% 12%, rgba(184, 255, 0, 0.16) 0%, transparent 68%);
+    }
+
+    .post-frame-accent {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 10px;
+      background: linear-gradient(90deg, var(--accent-lime) 0%, rgba(184, 255, 0, 0.2) 100%);
+      z-index: 20;
+    }
+
+    .post-header {
+      position: absolute;
+      top: 56px;
+      left: 64px;
+      right: 176px;
+      z-index: 30;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .post-logo {
+      position: absolute;
+      top: 48px;
+      right: 60px;
+      width: 88px;
+      height: 88px;
+      z-index: 40;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 20px;
+      background: rgba(10, 15, 30, 0.80);
+      border: var(--glass-border-accent);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
+      padding: 10px;
+    }
+
+    .post-logo img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+
+    .post-content {
+      position: absolute;
+      left: 64px;
+      right: 64px;
+      bottom: 64px;
+      z-index: 30;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    .post-card-panel {
+      background: rgba(10, 15, 30, 0.66);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 26px;
+      padding: 40px 44px;
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+      border-left: 6px solid var(--accent-lime);
+    }
+
+    .post-headline {
+      font-family: var(--font-display);
+      font-size: 94px;
+      font-weight: 800;
+      line-height: 0.94;
+      letter-spacing: 0.015em;
+      text-transform: uppercase;
+      color: var(--text-primary);
+      text-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+      margin-bottom: 20px;
+    }
+
+    .post-subheadline {
+      font-family: var(--font-body);
+      font-size: 32px;
+      font-weight: 500;
+      line-height: 1.38;
+      color: var(--text-secondary);
+    }
+
+    .post-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+    }
+
+    .credit-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 22px;
+      border-radius: 999px;
+      background: rgba(10, 15, 30, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      color: rgba(255, 255, 255, 0.88);
+      font-family: var(--font-body);
+      font-size: 22px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+    }
+
+    .handle-tag {
+      font-family: var(--font-display);
+      font-size: 32px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: var(--accent-lime);
+      text-transform: uppercase;
+    }
+  </style>
+</head>
+<body>
+  <div class="post-canvas">
+    <div class="post-frame-accent"></div>
+    <img id="bg-image" class="post-bg-image" src="" alt="" style="display:none;" />
+    <div class="post-overlay-gradient"></div>
+    <div class="broadcast-grid"></div>
+
+    <header class="post-header">
+      <div class="broadcast-badge">
+        <span class="broadcast-badge-dot"></span>
+        <span id="post-tag">BREAKING CRICKET</span>
+      </div>
+    </header>
+
+    <div class="post-logo">
+      <img id="brand-logo" src="../brand/logo.png" alt="Brand logo" />
+    </div>
+
+    <main class="post-content">
+      <div class="post-card-panel">
+        <h1 id="post-headline" class="post-headline">HEADLINE</h1>
+        <p id="post-subheadline" class="post-subheadline">Subheadline summary goes here.</p>
+      </div>
+
+      <div class="post-footer">
+        <div id="credit-badge" class="credit-badge">Credit: Source</div>
+        <div id="handle-tag" class="handle-tag">@CRICKETPULSE.IG</div>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

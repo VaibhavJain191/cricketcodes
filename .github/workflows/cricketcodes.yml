@@ -1,0 +1,129 @@
+name: cricketcodes-pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode (auto publishes due lanes; dry-run never publishes or pushes state)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - dry-run
+      force_lane:
+        description: "Optionally force a single lane regardless of IST schedule"
+        required: false
+        default: "none"
+        type: choice
+        options:
+          - none
+          - rss
+          - priority
+          - official
+          - reels
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cricketcodes-pipeline
+  cancel-in-progress: false
+
+jobs:
+  run-tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # LLM & Brand
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
+      GEMINI_MODELS: ${{ secrets.GEMINI_MODELS }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENAI_MODEL: ${{ secrets.OPENAI_MODEL }}
+      ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+      ELEVENLABS_VOICE_ID: ${{ secrets.ELEVENLABS_VOICE_ID }}
+      ELEVENLABS_MODEL_ID: ${{ secrets.ELEVENLABS_MODEL_ID }}
+      EDGE_TTS_VOICE: ${{ secrets.EDGE_TTS_VOICE }}
+      WHISPER_MODEL: ${{ secrets.WHISPER_MODEL }}
+      WHISPER_DEVICE: ${{ secrets.WHISPER_DEVICE }}
+      WHISPER_COMPUTE_TYPE: ${{ secrets.WHISPER_COMPUTE_TYPE }}
+      BRAND_HANDLE: ${{ secrets.BRAND_HANDLE }}
+
+      # Cloudinary & Meta Graph API
+      CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+      CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+      CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+      IG_USER_ID: ${{ secrets.IG_USER_ID }}
+      IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+      IG_API_VERSION: ${{ secrets.IG_API_VERSION }}
+
+      # 10-Provider Instagram Scraper Failover Stack
+      APIFY_API_TOKEN: ${{ secrets.APIFY_API_TOKEN }}
+      BRIGHTDATA_API_KEY: ${{ secrets.BRIGHTDATA_API_KEY }}
+      ENSEMBLEDATA_API_KEY: ${{ secrets.ENSEMBLEDATA_API_KEY }}
+      SOCIALAPIS_API_KEY: ${{ secrets.SOCIALAPIS_API_KEY }}
+      HASHDATA_API_KEY: ${{ secrets.HASHDATA_API_KEY }}
+      IGRAM_API_KEY: ${{ secrets.IGRAM_API_KEY }}
+      FASTSOCIAL_API_KEY: ${{ secrets.FASTSOCIAL_API_KEY }}
+      SOCIALFETCHER_API_KEY: ${{ secrets.SOCIALFETCHER_API_KEY }}
+      SCRAPECREATORS_API_KEY: ${{ secrets.SCRAPECREATORS_API_KEY }}
+      SCRAPEEVERYTHING_API_KEY: ${{ secrets.SCRAPEEVERYTHING_API_KEY }}
+      POST_PROVIDER_ORDER: ${{ secrets.POST_PROVIDER_ORDER }}
+      REEL_PROVIDER_ORDER: ${{ secrets.REEL_PROVIDER_ORDER }}
+
+      # Secret GitHub Gist State Sync
+      GIST_ID: ${{ secrets.GIST_ID }}
+      GH_GIST_TOKEN: ${{ secrets.GH_GIST_TOKEN }}
+
+      # Reel Safe-Zone Layout
+      REEL_TOP_MARGIN: "185"
+      REEL_BOTTOM_MARGIN: "410"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install FFmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install Python dependencies
+        run: pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Cache Playwright Chromium shell
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('requirements.txt') }}
+
+      - name: Install Playwright Chromium shell
+        run: python -m playwright install --with-deps --only-shell chromium
+
+      - name: Pull state from Secret Gist
+        id: pull
+        continue-on-error: ${{ inputs.mode == 'dry-run' }}
+        run: python -u pipeline/state_sync.py pull
+
+      - name: Run @cricketcodes tick dispatcher
+        run: |
+          ARGS=()
+          if [ "${{ inputs.mode }}" = "dry-run" ]; then
+            ARGS+=(--dry-run)
+          else
+            ARGS+=(--publish)
+          fi
+          if [ "${{ inputs.force_lane }}" != "none" ]; then
+            ARGS+=(--force-lane "${{ inputs.force_lane }}")
+          fi
+          python -u pipeline/run_tick.py "${ARGS[@]}"
+
+      - name: Push updated state to Secret Gist
+        if: always() && steps.pull.outcome == 'success' && inputs.mode != 'dry-run'
+        run: python -u pipeline/state_sync.py push

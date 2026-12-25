@@ -1,0 +1,6 @@
+{
+  "_comment": "Add real numeric Meta/Facebook Page Location IDs here when known. Never invent IDs.",
+  "_example": {
+    "Melbourne Cricket Ground": "REPLACE_WITH_NUMERIC_META_ID"
+  }
+}

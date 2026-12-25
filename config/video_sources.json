@@ -1,0 +1,56 @@
+{
+  "youtube_channels": [
+    {
+      "name": "ESPNcricinfo",
+      "channel_id": "UCujuVKmt_utAQZJghxlRMIQ"
+    },
+    {
+      "name": "cricket.com.au",
+      "channel_id": "UCkBY0aHJP9BwjZLDYxAQrKg"
+    },
+    {
+      "name": "Sky Sports Cricket",
+      "channel_id": "UCkd4takjjF1EGD1TKIK2QiA"
+    },
+    {
+      "name": "England & Wales Cricket Board",
+      "channel_id": "UCFRyOJuYjMDcUrGN1OCqhKQ"
+    },
+    {
+      "name": "Big Bash League",
+      "channel_id": "UCIZTs-TArrzk13rk0kSV-Cw"
+    },
+    {
+      "name": "ICC",
+      "channel_id": "UCt2JXOLNxqry7B_4rRZME3Q"
+    }
+  ],
+  "instagram_groups": {
+    "priority": [
+      "cricbuzz",
+      "cricinfo"
+    ],
+    "official": [
+      "icc",
+      "indiancricketteam",
+      "skysportscricket",
+      "cricketcomau"
+    ],
+    "reels": [
+      "starsportsindia",
+      "sonysportsnetwork",
+      "sonylivindia"
+    ]
+  },
+  "instagram_pages": [
+    "cricbuzz",
+    "cricinfo",
+    "icc",
+    "indiancricketteam",
+    "skysportscricket",
+    "cricketcomau",
+    "starsportsindia",
+    "sonysportsnetwork",
+    "sonylivindia"
+  ]
+}

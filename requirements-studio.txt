@@ -1,0 +1,4 @@
+# HyperFrames voiceover & timestamp studio dependencies (local only, not needed in CI)
+-r requirements.txt
+edge-tts>=6.1.12
+faster-whisper>=1.0.3

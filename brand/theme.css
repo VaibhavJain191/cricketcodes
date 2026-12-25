@@ -1,0 +1,296 @@
+/* ==========================================================================
+   CRICKET IG STUDIO — DARK SPORTS-BROADCAST BRAND THEME
+   Deep Navy #0A0F1E | Electric Lime #B8FF00 | Barlow Condensed + Inter
+   ========================================================================== */
+
+@import url("https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,600;0,700;0,800;1,700;1,800&family=Inter:wght@400;500;600;700;800&display=swap");
+
+:root {
+  /* Core Palette */
+  --bg-navy: #0A0F1E;
+  --bg-navy-deep: #060913;
+  --bg-navy-elevated: #111933;
+  --bg-navy-panel: rgba(16, 24, 48, 0.72);
+
+  --accent-lime: #B8FF00;
+  --accent-lime-dim: rgba(184, 255, 0, 0.16);
+  --accent-lime-border: rgba(184, 255, 0, 0.42);
+  --accent-lime-glow: 0 0 28px rgba(184, 255, 0, 0.35);
+
+  --accent-cyan: #22D3EE;
+  --accent-danger: #FF4D6D;
+
+  /* Typography */
+  --text-primary: #FFFFFF;
+  --text-secondary: rgba(255, 255, 255, 0.78);
+  --text-muted: rgba(255, 255, 255, 0.52);
+
+  --font-display: "Barlow Condensed", sans-serif;
+  --font-body: "Inter", system-ui, -apple-system, sans-serif;
+
+  /* Surfaces & Glassmorphism */
+  --glass-bg: linear-gradient(
+    145deg,
+    rgba(22, 33, 62, 0.74) 0%,
+    rgba(10, 15, 30, 0.82) 100%
+  );
+  --glass-border: 1px solid rgba(255, 255, 255, 0.14);
+  --glass-border-accent: 1px solid rgba(184, 255, 0, 0.38);
+  --glass-blur: blur(22px);
+  --glass-shadow: 0 24px 60px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+
+  /* Radii */
+  --radius-sm: 10px;
+  --radius-md: 18px;
+  --radius-lg: 26px;
+  --radius-pill: 999px;
+
+  /* Canvas & Safe Zones (Instagram Reels 1080x1920) */
+  --canvas-w: 1080px;
+  --canvas-h: 1920px;
+  --safe-x: 72px;
+  --safe-top: 112px;
+  --safe-bottom: 240px;
+
+  /* Logo Slot */
+  --logo-size: 84px;
+  --logo-top: 84px;
+  --logo-right: 72px;
+}
+
+/* Base Reset */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  background: var(--bg-navy);
+  color: var(--text-primary);
+  font-family: var(--font-body);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+/* Broadcast Canvas Background */
+.broadcast-canvas {
+  position: relative;
+  width: var(--canvas-w);
+  height: var(--canvas-h);
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse 900px 680px at 82% 14%, rgba(184, 255, 0, 0.14) 0%, transparent 62%),
+    radial-gradient(ellipse 840px 840px at 14% 88%, rgba(34, 211, 238, 0.10) 0%, transparent 60%),
+    linear-gradient(170deg, #0D152B 0%, var(--bg-navy) 48%, var(--bg-navy-deep) 100%);
+}
+
+/* Subtle Stadium Pitch / Broadcast Grid Overlay */
+.broadcast-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.032) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.032) 1px, transparent 1px);
+  background-size: 64px 64px;
+  mask-image: radial-gradient(circle at 50% 42%, black 25%, transparent 86%);
+  -webkit-mask-image: radial-gradient(circle at 50% 42%, black 25%, transparent 86%);
+}
+
+.broadcast-scanlines {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: repeating-linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0.015) 0px,
+    rgba(255, 255, 255, 0.015) 1px,
+    transparent 1px,
+    transparent 4px
+  );
+  opacity: 0.55;
+}
+
+/* Corner Brand Logo Slot */
+.brand-logo-slot {
+  position: absolute;
+  top: var(--logo-top);
+  right: var(--logo-right);
+  width: var(--logo-size);
+  height: var(--logo-size);
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-md);
+  background: rgba(10, 15, 30, 0.72);
+  border: var(--glass-border-accent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  padding: 10px;
+}
+
+.brand-logo-slot img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+/* Typography Helpers */
+.font-display {
+  font-family: var(--font-display);
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  line-height: 0.94;
+}
+
+.font-body {
+  font-family: var(--font-body);
+}
+
+.text-lime {
+  color: var(--accent-lime);
+}
+
+.text-glow-lime {
+  text-shadow: 0 0 24px rgba(184, 255, 0, 0.45);
+}
+
+/* Live / Broadcast Pill Badge */
+.broadcast-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 22px;
+  border-radius: var(--radius-pill);
+  background: rgba(184, 255, 0, 0.14);
+  border: 1.5px solid var(--accent-lime-border);
+  color: var(--accent-lime);
+  font-family: var(--font-display);
+  font-weight: 800;
+  font-size: 28px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.broadcast-badge-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--accent-lime);
+  box-shadow: var(--accent-lime-glow);
+}
+
+/* Glassmorphic Stat Card */
+.stat-card {
+  position: relative;
+  background: var(--glass-bg);
+  border: var(--glass-border);
+  border-radius: var(--radius-lg);
+  padding: 30px 34px;
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-shadow);
+  overflow: hidden;
+}
+
+.stat-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: linear-gradient(90deg, var(--accent-lime) 0%, rgba(184, 255, 0, 0.15) 100%);
+}
+
+.stat-card.accent {
+  border: var(--glass-border-accent);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.58), 0 0 40px rgba(184, 255, 0, 0.12);
+}
+
+.stat-label {
+  font-family: var(--font-body);
+  font-size: 23px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.stat-value {
+  font-family: var(--font-display);
+  font-size: 92px;
+  font-weight: 800;
+  line-height: 0.92;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.stat-value.lime {
+  color: var(--accent-lime);
+  text-shadow: 0 0 22px rgba(184, 255, 0, 0.28);
+}
+
+.stat-subtext {
+  font-family: var(--font-body);
+  font-size: 22px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+/* Stat Progress Bar */
+.stat-bar-track {
+  width: 100%;
+  height: 16px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.10);
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.stat-bar-fill {
+  height: 100%;
+  width: 100%;
+  border-radius: var(--radius-pill);
+  transform-origin: left center;
+  transform: scaleX(0);
+  background: linear-gradient(90deg, #9CE600 0%, var(--accent-lime) 70%, #E2FF8A 100%);
+  box-shadow: 0 0 18px rgba(184, 255, 0, 0.45);
+}
+
+.stat-bar-fill.secondary {
+  background: linear-gradient(90deg, #0EA5E9 0%, var(--accent-cyan) 100%);
+  box-shadow: 0 0 16px rgba(34, 211, 238, 0.35);
+}
+
+/* Source Verification Chip */
+.source-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 20px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: var(--text-secondary);
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.source-chip .check {
+  color: var(--accent-lime);
+  font-weight: 800;
+}
