@@ -30,10 +30,11 @@ import re
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 import requests
 from dotenv import load_dotenv
@@ -44,6 +45,8 @@ OUTPUT_DIR = ROOT_DIR / "output"
 TEMPLATE_PATH = ROOT_DIR / "templates" / "post_card.html"
 BACKGROUNDS_DIR = ROOT_DIR / "assets" / "backgrounds"
 PHOTO_CACHE_DIR = OUTPUT_DIR / "photo_cache"
+USED_PHOTOS_PATH = OUTPUT_DIR / "used_photos.json"
+USED_STORIES_PATH = OUTPUT_DIR / "used_stories.json"
 DEFAULT_CLUSTERS = OUTPUT_DIR / "news_clusters.json"
 DEFAULT_PNG = OUTPUT_DIR / "post.png"
 DEFAULT_CAPTION = OUTPUT_DIR / "post_caption.txt"
@@ -52,8 +55,10 @@ load_dotenv(ROOT_DIR / ".env")
 
 try:
     from pipeline.llm_client import call_llm_json
+    from pipeline.security import redact_secrets
 except ImportError:
     from llm_client import call_llm_json
+    from security import redact_secrets
 
 STANDARD_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
@@ -78,14 +83,251 @@ WIKI_SKIP_KEYWORDS = (
 
 MIN_WIKI_SUMMARY_WIDTH = 400
 MIN_COMMONS_WIDTH = 600
-MAX_WIKI_CANDIDATES = 4
-MAX_DDGS_CANDIDATES = 5
+MAX_WIKI_CANDIDATES = 6
+MAX_DDGS_CANDIDATES = 8
+MAX_ACTION_VISION_TRIES = 6
 MAX_CACHED_PER_PLAYER = 5
+MAX_USED_PHOTOS = 300
 VISION_MIN_CONFIDENCE = 0.80
+SAME_STORY_COOLDOWN_HOURS = 12
+SAME_PLAYER_COOLDOWN_HOURS = 6
+
+ACTION_FILENAME_HINTS = (
+    "bowling", "batting", "match", "action", "test", "odi", "t20", "ashes",
+    "cup", "wicket", "celebrat", "fielding", "catch", "stadium", "mcg", "lords",
+    "oval", "vs", "2023", "2024", "2025", "2026", "ipl", "bbl", "wtc",
+)
+PORTRAIT_FILENAME_HINTS = (
+    "portrait", "headshot", "mugshot", "press", "conference", "event", "award",
+    "ceremony", "suit", "blazer", "cropped", "crop", "profile",
+)
+COOLDOWN_STOP_WORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "his", "her", "are",
+    "was", "were", "has", "have", "had", "over", "into", "about", "after", "before",
+    "cricket", "player", "update", "news", "says", "will", "could", "would", "what",
+    "who", "how", "why", "its", "their", "out", "new", "more", "most", "very",
+    "still", "just", "now", "set", "gets", "got", "been", "being", "than", "then",
+}
+TRACKING_QUERY_PARAMS = {"fbclid", "gclid", "mc_cid", "mc_eid", "ref"}
 
 
 def _slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", (name or "unknown").lower()).strip("_") or "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Used Photos Rolling History (output/used_photos.json, last 300 URLs)
+# ---------------------------------------------------------------------------
+
+def normalize_photo_url(url: str) -> str:
+    """Normalize a photo URL for reliable duplicate detection without colliding distinct files."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        scheme = parts.scheme.lower()
+        netloc = parts.netloc.lower()
+        path = parts.path.rstrip("/")
+        filtered_q = [
+            (k, v)
+            for k, v in parse_qsl(parts.query, keep_blank_values=False)
+            if not k.lower().startswith("utm_") and k.lower() not in TRACKING_QUERY_PARAMS
+        ]
+        filtered_q.sort()
+        query = urlencode(filtered_q)
+        return urlunsplit((scheme, netloc, path, query, ""))
+    except Exception:
+        return raw.split("#", 1)[0].rstrip("/")
+
+
+def load_used_photos() -> list[str]:
+    if not USED_PHOTOS_PATH.exists():
+        return []
+    try:
+        raw = json.loads(USED_PHOTOS_PATH.read_text(encoding="utf-8"))
+        items = raw.get("used_urls", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            norm = normalize_photo_url(str(item))
+            if norm and norm not in seen:
+                seen.add(norm)
+                out.append(norm)
+        return out[-MAX_USED_PHOTOS:]
+    except Exception as exc:
+        print(f"[used_photos] WARN: Could not load {USED_PHOTOS_PATH.name}: {exc}", file=sys.stderr)
+        return []
+
+
+def record_used_photo(url: str) -> bool:
+    """Record a photo URL ONLY after a post is actually published live."""
+    norm = normalize_photo_url(url)
+    if not norm:
+        return False
+    urls = load_used_photos()
+    if norm in urls:
+        urls.remove(norm)
+    urls.append(norm)
+    urls = urls[-MAX_USED_PHOTOS:]
+    USED_PHOTOS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    USED_PHOTOS_PATH.write_text(
+        json.dumps(
+            {
+                "used_urls": urls,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    print(f"[used_photos] Recorded published photo URL (total={len(urls)}/{MAX_USED_PHOTOS}): {norm}")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Same-Player / Same-Story Cooldown (uses output/used_stories.json)
+# ---------------------------------------------------------------------------
+
+def _norm_subject(name: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", " ", (name or "").lower())).strip()
+
+
+def _headline_keywords(text: str, subject_norm: str = "") -> set[str]:
+    subj_tokens = set(subject_norm.split()) if subject_norm else set()
+    return {
+        w
+        for w in re.findall(r"[a-z0-9]+", (text or "").lower())
+        if len(w) >= 3 and w not in COOLDOWN_STOP_WORDS and w not in subj_tokens
+    }
+
+
+def _scoreline_signatures(text: str) -> set[str]:
+    s = (text or "").lower()
+    sigs: set[str] = set()
+    for pat in (
+        r"\b\d{1,3}/\d{1,2}\b",
+        r"\b\d{1,3}\s*(?:for|-)\s*\d{1,2}\b",
+        r"\b\d{1,3}\s*(?:wickets?|runs?|not out|off\s+\d+)\b",
+        r"\b(?:five-for|5-for|fifer|hat-trick|century|hundred|double century|fifty|duck)\b",
+    ):
+        for m in re.findall(pat, s):
+            sigs.add(re.sub(r"\s+", " ", m).strip())
+    return sigs
+
+
+def check_subject_story_cooldown(
+    *,
+    subject_name: str = "",
+    headline: str = "",
+    text: str = "",
+    stories_path: Path = USED_STORIES_PATH,
+    same_story_hours: int = SAME_STORY_COOLDOWN_HOURS,
+    same_player_hours: int = SAME_PLAYER_COOLDOWN_HOURS,
+) -> dict[str, Any]:
+    """Check if the same player/story was already published recently in used_stories.json.
+
+    Rules:
+      1. 12h same-story cooldown: same normalized player + overlapping headline/text keywords.
+      2. 6h same-player cap: max 1 post per player per 6h UNLESS the new headline clearly
+         represents a different event or scoreline (distinct scoreline/stat signature + low overlap).
+    """
+    default_res = {
+        "skip": False,
+        "reason": "no_cooldown_hit",
+        "matched_ref_id": None,
+        "matched_subject": "",
+        "matched_headline": "",
+        "hours_ago": None,
+    }
+    if not stories_path.exists():
+        return default_res
+
+    try:
+        raw = json.loads(stories_path.read_text(encoding="utf-8"))
+        stories = raw.get("stories", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    except Exception:
+        return default_res
+
+    now = datetime.now(timezone.utc)
+    subj_norm = _norm_subject(subject_name)
+    cand_headline = (headline or text[:180]).strip()
+    cand_blob = f"{cand_headline} {text}".strip()
+    cand_blob_norm = f" {_norm_subject(cand_blob)} "
+    cand_sigs = _scoreline_signatures(cand_headline)
+
+    for st in reversed(stories):
+        ts_raw = st.get("timestamp")
+        if not ts_raw:
+            continue
+        try:
+            dt = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+            if not dt.tzinfo:
+                dt = dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            continue
+        hours_ago = (now - dt).total_seconds() / 3600.0
+        if hours_ago < 0 or hours_ago > same_story_hours:
+            continue
+
+        old_subj_raw = str(st.get("subject") or "").strip()
+        old_subj = _norm_subject(old_subj_raw)
+        if not old_subj:
+            continue
+
+        # Match explicitly by subject_name, OR pre-LLM when the known player's full name appears in candidate text
+        same_player = False
+        if subj_norm:
+            same_player = (subj_norm == old_subj) or (
+                len(old_subj.split()) >= 2 and (old_subj in subj_norm or subj_norm in old_subj)
+            )
+        elif len(old_subj) >= 5 and len(old_subj.split()) >= 2:
+            same_player = f" {old_subj} " in cand_blob_norm
+
+        if not same_player:
+            continue
+
+        old_headline = str(st.get("headline") or "")
+        old_summary = str(st.get("summary") or "")
+        new_kw = _headline_keywords(cand_headline, old_subj)
+        old_kw = _headline_keywords(f"{old_headline} {old_summary[:120]}", old_subj)
+        shared = new_kw & old_kw
+        overlap = (len(shared) / min(len(new_kw), len(old_kw))) if (new_kw and old_kw) else 0.0
+
+        # Rule 1: 12h same-player + overlapping story keywords
+        if overlap >= 0.35 or len(shared) >= 2:
+            return {
+                "skip": True,
+                "reason": (
+                    f"same_story_12h: '{old_subj_raw}' posted {hours_ago:.1f}h ago "
+                    f"(overlap={overlap:.2f}, shared={sorted(shared)[:4]})"
+                ),
+                "matched_ref_id": st.get("ref_id"),
+                "matched_subject": old_subj_raw,
+                "matched_headline": old_headline,
+                "hours_ago": round(hours_ago, 2),
+            }
+
+        # Rule 2: 6h same-player cap unless clearly a different event/scoreline
+        if hours_ago <= same_player_hours:
+            old_sigs = _scoreline_signatures(old_headline)
+            has_new_scoreline = bool(cand_sigs - old_sigs)
+            if has_new_scoreline and overlap < 0.25:
+                continue
+            return {
+                "skip": True,
+                "reason": (
+                    f"player_cooldown_6h: '{old_subj_raw}' already posted {hours_ago:.1f}h ago "
+                    f"(no distinct new scoreline; overlap={overlap:.2f})"
+                ),
+                "matched_ref_id": st.get("ref_id"),
+                "matched_subject": old_subj_raw,
+                "matched_headline": old_headline,
+                "hours_ago": round(hours_ago, 2),
+            }
+
+    return default_res
 
 
 def load_story_input(clusters_path: Path, text: str | None, source: str | None) -> tuple[str, str]:
@@ -221,18 +463,30 @@ def verify_candidate_with_vision(
     source_label: str,
     source_url: str,
 ) -> tuple[bool, dict[str, Any]]:
-    """Strict Gemini Vision gate — returns (accepted, verdict_dict)."""
+    """Strict Gemini Vision gate — returns (accepted, verdict_dict).
+
+    In addition to strict identity/cricket/no-watermark checks, classifies
+    `is_match_action`, `photo_style`, and `action_score` so in-game action photos
+    are strongly preferred over static headshots or studio portraits.
+    """
     system_prompt = "You are a strict cricket photo editor. Return valid JSON ONLY."
     user_prompt = (
         f"You are a strict cricket photo editor. Subject expected: '{subject_name}'. "
         f"Story headline: '{headline}'. Look closely at this image and respond in strict JSON: "
         '{"is_real_photo": bool, "matches_cricket_context": bool, '
         '"matches_subject_name_or_team": bool, "has_unrelated_object": bool, '
-        '"has_heavy_watermark_or_text": bool, "confidence": 0.0-1.0, '
+        '"has_heavy_watermark_or_text": bool, "is_match_action": bool, '
+        '"photo_style": "match_action|celebration|training|press_event|portrait_headshot|other", '
+        '"action_score": 0.0-1.0, "confidence": 0.0-1.0, '
         '"what_is_pictured": "short description"}. '
-        "Mark has_unrelated_object=true for food, dance, costumes, memes, cartoons, "
-        "unrelated celebrities, logos, or diagrams. Mark matches_subject_name_or_team=false "
-        "if it clearly shows a different person/sport/object."
+        "Rules: "
+        "1) Mark has_unrelated_object=true for food, dance, costumes, memes, cartoons, unrelated celebrities, logos, or diagrams. "
+        "2) Mark has_heavy_watermark_or_text=true for stock watermarks, news headline graphics, scorecards, or embedded text overlays. "
+        "3) Mark matches_subject_name_or_team=false if it clearly shows a different person/sport/object. "
+        "4) Mark is_match_action=true ONLY when the player is wearing cricket kit on the field/pitch/stadium "
+        "(bowling, batting, fielding, wicketkeeping, celebrating, or walking out in a match). "
+        "Mark is_match_action=false for static headshots, Wikipedia mugshots, studio portraits, press conferences, or civilian clothes. "
+        "Set action_score near 1.0 for crisp on-field action/celebration photos, 0.4-0.6 for training, and <=0.25 for static portraits/press photos."
     )
     try:
         verdict = call_llm_json(
@@ -249,17 +503,23 @@ def verify_candidate_with_vision(
             f"[verify_photo] REJECT ({source_label}) Gemini Vision error: {exc} | url={source_url}",
             file=sys.stderr,
         )
-        return False, {"what_is_pictured": f"vision_error: {exc}", "confidence": 0.0}
+        return False, {"what_is_pictured": f"vision_error: {exc}", "confidence": 0.0, "is_match_action": False, "action_score": 0.0}
 
     is_real = bool(verdict.get("is_real_photo", False))
     cricket_ok = bool(verdict.get("matches_cricket_context", False))
     subject_ok = bool(verdict.get("matches_subject_name_or_team", False))
     unrelated = bool(verdict.get("has_unrelated_object", True))
     watermarked = bool(verdict.get("has_heavy_watermark_or_text", True))
+    is_match_action = bool(verdict.get("is_match_action", False))
+    photo_style = str(verdict.get("photo_style") or ("match_action" if is_match_action else "other")).strip()
     try:
         conf = float(verdict.get("confidence", 0.0))
     except Exception:
         conf = 0.0
+    try:
+        action_score = float(verdict.get("action_score", 0.8 if is_match_action else 0.2))
+    except Exception:
+        action_score = 0.8 if is_match_action else 0.2
     desc = str(verdict.get("what_is_pictured", "")).strip()
 
     reasons: list[str] = []
@@ -279,7 +539,8 @@ def verify_candidate_with_vision(
     accepted = len(reasons) == 0
     if accepted:
         print(
-            f"[verify_photo] ACCEPT ({source_label}) conf={conf:.2f} | "
+            f"[verify_photo] ACCEPT ({source_label}) conf={conf:.2f} action={is_match_action} "
+            f"style={photo_style} action_score={action_score:.2f} | "
             f"pictured='{desc}' | url={source_url}"
         )
     else:
@@ -290,6 +551,9 @@ def verify_candidate_with_vision(
     return accepted, {
         **verdict,
         "confidence": conf,
+        "is_match_action": is_match_action,
+        "photo_style": photo_style,
+        "action_score": round(action_score, 2),
         "what_is_pictured": desc,
         "rejection_reasons": reasons,
     }
@@ -331,7 +595,64 @@ def _download_bytes_and_dims(
 
 
 # ---------------------------------------------------------------------------
-# Stage 1: Exact Wikipedia REST Summary + PageImages + Wikimedia Commons
+# Source Article og:image Extractor (clean newsroom match photos)
+# ---------------------------------------------------------------------------
+
+_OG_META_RE = re.compile(
+    r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']|'
+    r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\']',
+    re.IGNORECASE,
+)
+
+
+def fetch_article_og_candidates(article_url: str | None) -> list[dict[str, Any]]:
+    """Fetch clean og:image / twitter:image from a source news article as a high-priority candidate."""
+    raw_url = (article_url or "").strip()
+    if not raw_url.startswith(("http://", "https://")):
+        return []
+    try:
+        resp = requests.get(
+            raw_url,
+            headers={**STANDARD_HEADERS, "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"},
+            timeout=10,
+        )
+        if resp.status_code != 200:
+            print(f"[stage0_og] Article HTTP {resp.status_code}: {raw_url}")
+            return []
+        head_html = resp.text[:40_000]
+        seen: set[str] = set()
+        candidates: list[dict[str, Any]] = []
+        for m in _OG_META_RE.finditer(head_html):
+            found = html.unescape((m.group(1) or m.group(2) or "").strip())
+            if not found:
+                continue
+            full_url = urljoin(raw_url, found)
+            lower = full_url.lower()
+            if full_url in seen or lower.endswith(".svg"):
+                continue
+            if _is_junk_ddgs_candidate("", full_url, "") or any(
+                bad in lower for bad in ("/logo", "default_image", "placeholder", "favicon")
+            ):
+                continue
+            seen.add(full_url)
+            candidates.append({
+                "source": "article_og",
+                "url": full_url,
+                "min_width": 600,
+                "title": "article og:image",
+                "headers": STANDARD_HEADERS,
+                "is_action_priority": True,
+            })
+        if candidates:
+            print(f"[stage0_og] Found {len(candidates)} og:image candidate(s) from {raw_url}")
+        return candidates[:2]
+    except Exception as exc:
+        print(f"[stage0_og] WARN: Failed to fetch article og:image ({type(exc).__name__}: {exc})", file=sys.stderr)
+        return []
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: Wikimedia Commons Match/Action Photos vs Wikipedia Lead Portrait
 # ---------------------------------------------------------------------------
 
 def _is_cricket_wiki_page(data: dict[str, Any]) -> bool:
@@ -346,8 +667,114 @@ def _wiki_url_ok(url: str) -> bool:
     return not any(k in lower for k in WIKI_SKIP_KEYWORDS)
 
 
-def collect_wikimedia_candidates(subject_name: str) -> list[dict[str, Any]]:
-    """Collect verified-page candidates from Wikipedia Summary/PageImages + Commons Category."""
+def _commons_action_rank(title: str, w: int, h: int) -> tuple[int, float]:
+    lower = (title or "").lower()
+    action_hits = sum(1 for k in ACTION_FILENAME_HINTS if k in lower)
+    portrait_hits = sum(1 for k in PORTRAIT_FILENAME_HINTS if k in lower)
+    # Higher score = more likely a fresh on-field match/action photo
+    score = action_hits * 2 - portrait_hits * 3
+    aspect_dist = abs((w / max(1, h)) - 0.85)
+    return (-score, aspect_dist)
+
+
+def collect_wikimedia_commons_candidates(subject_name: str) -> list[dict[str, Any]]:
+    """Collect match/action photos from Wikimedia Commons Category + file search."""
+    clean = subject_name.strip()
+    if not clean:
+        return []
+
+    commons_hits: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+
+    def _collect_pages(pages: list[dict[str, Any]]) -> None:
+        for pg in pages:
+            pg_title = str(pg.get("title") or "")
+            if not _wiki_url_ok(pg_title):
+                continue
+            info = (pg.get("imageinfo") or [{}])[0]
+            mime = str(info.get("mime") or "").lower()
+            w = int(info.get("width") or 0)
+            h = int(info.get("height") or 0)
+            url = str(info.get("url") or "")
+            if mime in {"image/jpeg", "image/png"} and w >= MIN_COMMONS_WIDTH and h >= 400 and url:
+                if url not in seen_urls and _wiki_url_ok(url):
+                    seen_urls.add(url)
+                    commons_hits.append({"title": pg_title, "url": url, "w": w, "h": h})
+
+    # 1a. Category:{subject_name}
+    try:
+        resp = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            headers=WIKI_HEADERS,
+            params={
+                "action": "query",
+                "generator": "categorymembers",
+                "gcmtitle": f"Category:{clean}",
+                "gcmtype": "file",
+                "gcmnamespace": 6,
+                "gcmlimit": 25,
+                "prop": "imageinfo",
+                "iiprop": "url|size|mime",
+                "format": "json",
+            },
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            pages = list(((resp.json().get("query") or {}).get("pages") or {}).values())
+            _collect_pages(pages)
+        else:
+            print(f"[stage1_commons] Category HTTP {resp.status_code} for 'Category:{clean}'")
+    except Exception as exc:
+        print(f"[stage1_commons] Category lookup error for '{clean}': {exc}", file=sys.stderr)
+
+    # 1b. Commons file search for action photos (broadens pool beyond a single lead portrait)
+    try:
+        resp = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            headers=WIKI_HEADERS,
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": f"{clean} cricket",
+                "gsrnamespace": 6,
+                "gsrlimit": 15,
+                "prop": "imageinfo",
+                "iiprop": "url|size|mime",
+                "format": "json",
+            },
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            last_name = clean.split()[-1].lower()
+            pages = [
+                pg
+                for pg in ((resp.json().get("query") or {}).get("pages") or {}).values()
+                if last_name in str(pg.get("title") or "").lower()
+            ]
+            _collect_pages(pages)
+        else:
+            print(f"[stage1_commons] Search HTTP {resp.status_code} for '{clean} cricket'")
+    except Exception as exc:
+        print(f"[stage1_commons] Search lookup error for '{clean}': {exc}", file=sys.stderr)
+
+    commons_hits.sort(key=lambda c: _commons_action_rank(c["title"], c["w"], c["h"]))
+    out = [
+        {
+            "source": "wikimedia_commons",
+            "url": hit["url"],
+            "min_width": MIN_COMMONS_WIDTH,
+            "title": hit["title"],
+            "headers": WIKI_HEADERS,
+            "is_action_priority": True,
+        }
+        for hit in commons_hits[:MAX_WIKI_CANDIDATES]
+    ]
+    print(f"[stage1_commons] Collected {len(out)} Commons match/action candidate(s) for '{clean}'")
+    return out
+
+
+def collect_wikipedia_lead_candidates(subject_name: str) -> list[dict[str, Any]]:
+    """LAST-RESORT fallback: Wikipedia REST Summary / PageImages lead portrait."""
     clean = subject_name.strip()
     if not clean:
         return []
@@ -355,13 +782,19 @@ def collect_wikimedia_candidates(subject_name: str) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
 
-    def _add(source: str, url: str, min_w: int, title: str = "") -> None:
+    def _add(url: str, title: str = "") -> None:
         if not url or url in seen_urls or not _wiki_url_ok(url):
             return
         seen_urls.add(url)
-        candidates.append({"source": source, "url": url, "min_width": min_w, "title": title})
+        candidates.append({
+            "source": "wikipedia_lead",
+            "url": url,
+            "min_width": MIN_WIKI_SUMMARY_WIDTH,
+            "title": title,
+            "headers": WIKI_HEADERS,
+            "is_action_priority": False,
+        })
 
-    # 1a. Wikipedia REST page summary
     for title in (clean, f"{clean} (cricketer)"):
         try:
             encoded = quote(title.replace(" ", "_"), safe="")
@@ -371,19 +804,18 @@ def collect_wikimedia_candidates(subject_name: str) -> list[dict[str, Any]]:
                 timeout=12,
             )
             if resp.status_code != 200:
-                print(f"[stage1_wiki] REST summary HTTP {resp.status_code} for '{title}'")
+                print(f"[fallback_wiki] REST summary HTTP {resp.status_code} for '{title}'")
                 continue
             data = resp.json()
             if not _is_cricket_wiki_page(data):
-                print(f"[stage1_wiki] Skip non-cricket/disambiguation page: '{title}' (type={data.get('type')})")
+                print(f"[fallback_wiki] Skip non-cricket/disambiguation page: '{title}' (type={data.get('type')})")
                 continue
             orig = (data.get("originalimage") or {}).get("source")
             thumb = (data.get("thumbnail") or {}).get("source")
             if orig:
-                _add("wikipedia", orig, MIN_WIKI_SUMMARY_WIDTH, data.get("title", title))
+                _add(orig, data.get("title", title))
             elif thumb:
-                _add("wikipedia", thumb, MIN_WIKI_SUMMARY_WIDTH, data.get("title", title))
-            # Also query pageimages for a crisp 1200px thumbnail if summary was smaller
+                _add(thumb, data.get("title", title))
             pi = requests.get(
                 "https://en.wikipedia.org/w/api.php",
                 headers=WIKI_HEADERS,
@@ -403,71 +835,71 @@ def collect_wikimedia_candidates(subject_name: str) -> list[dict[str, Any]]:
                     pi_thumb = (page.get("thumbnail") or {}).get("source")
                     pi_orig = (page.get("original") or {}).get("source")
                     if pi_thumb:
-                        _add("wikipedia", pi_thumb, MIN_WIKI_SUMMARY_WIDTH, page.get("title", title))
+                        _add(pi_thumb, page.get("title", title))
                     if pi_orig:
-                        _add("wikipedia", pi_orig, MIN_WIKI_SUMMARY_WIDTH, page.get("title", title))
+                        _add(pi_orig, page.get("title", title))
             if candidates:
                 break
         except Exception as exc:
-            print(f"[stage1_wiki] REST summary error for '{title}': {exc}", file=sys.stderr)
+            print(f"[fallback_wiki] REST summary error for '{title}': {exc}", file=sys.stderr)
 
-    # 1b. Wikimedia Commons category photos (>= 600px wide, JPEG/PNG)
-    try:
-        resp = requests.get(
-            "https://commons.wikimedia.org/w/api.php",
-            headers=WIKI_HEADERS,
-            params={
-                "action": "query",
-                "generator": "categorymembers",
-                "gcmtitle": f"Category:{clean}",
-                "gcmtype": "file",
-                "gcmnamespace": 6,
-                "gcmlimit": 15,
-                "prop": "imageinfo",
-                "iiprop": "url|size|mime",
-                "format": "json",
-            },
-            timeout=15,
-        )
-        if resp.status_code != 200:
-            print(f"[stage1_commons] Category HTTP {resp.status_code} for 'Category:{clean}'")
-        else:
-            pages = list(((resp.json().get("query") or {}).get("pages") or {}).values())
-            commons_hits: list[dict[str, Any]] = []
-            for pg in pages:
-                pg_title = str(pg.get("title") or "")
-                if not _wiki_url_ok(pg_title):
-                    continue
-                info = (pg.get("imageinfo") or [{}])[0]
-                mime = str(info.get("mime") or "").lower()
-                w = int(info.get("width") or 0)
-                h = int(info.get("height") or 0)
-                url = str(info.get("url") or "")
-                if mime in {"image/jpeg", "image/png"} and w >= MIN_COMMONS_WIDTH and h >= 400 and url:
-                    commons_hits.append({"title": pg_title, "url": url, "w": w, "h": h})
-            # Prefer portrait/square/4:5-friendly shots first, up to 5
-            commons_hits.sort(key=lambda c: abs((c["w"] / max(1, c["h"])) - 0.85))
-            for hit in commons_hits[:5]:
-                _add("wikimedia_commons", hit["url"], MIN_COMMONS_WIDTH, hit["title"])
-    except Exception as exc:
-        print(f"[stage1_commons] Category lookup error for '{clean}': {exc}", file=sys.stderr)
-
-    print(f"[stage1] Collected {len(candidates)} Wikipedia/Commons candidate(s) for '{clean}'")
-    return candidates[:MAX_WIKI_CANDIDATES]
+    print(f"[fallback_wiki] Collected {len(candidates)} Wikipedia lead fallback candidate(s) for '{clean}'")
+    return candidates[:3]
 
 
 # ---------------------------------------------------------------------------
-# Stage 2: Strictly Filtered ddgs Image Search (Fallback Only)
+# Stage 2: Match/Action-First Strictly Filtered ddgs Image Search
 # ---------------------------------------------------------------------------
+
+def _extract_context_hint(headline: str, subject_name: str) -> str:
+    """Pull compact opponent/series terms from headline for sharper action photo queries."""
+    subj_tokens = set(_norm_subject(subject_name).split())
+    words = re.findall(r"[A-Za-z0-9]+", headline or "")
+    # Common country-name prefixes that must not be stripped from team names
+    keep_prefixes = {"new", "south", "west", "sri", "hong", "papua"}
+    keep: list[str] = []
+    skip_words = (COOLDOWN_STOP_WORDS - keep_prefixes) | {"vs", "versus", "returns", "return", "squad"}
+    i = 0
+    while i < len(words) and len(keep) < 3:
+        w = words[i]
+        lw = w.lower()
+        if lw in subj_tokens or len(lw) < 2 or lw in skip_words:
+            i += 1
+            continue
+        if lw in keep_prefixes and i + 1 < len(words) and words[i + 1][0].isupper():
+            pair = f"{w} {words[i + 1]}"
+            if pair.lower() not in {k.lower() for k in keep}:
+                keep.append(pair)
+            i += 2
+            continue
+        if w.isupper() or w[0].isupper() or lw in {"test", "odi", "t20", "ipl", "bbl", "wtc", "ashes"}:
+            if lw not in {k.lower() for k in keep}:
+                keep.append(w)
+        i += 1
+    return " ".join(keep)
+
 
 def _is_junk_ddgs_candidate(title: str, image_url: str, page_url: str) -> bool:
     blob = f"{title} {image_url} {page_url}".lower()
     return any(bad in blob for bad in JUNK_URL_KEYWORDS)
 
 
-def collect_ddgs_candidates(subject_name: str, query_fallback: str = "") -> list[dict[str, Any]]:
+def collect_ddgs_candidates(
+    subject_name: str,
+    query_fallback: str = "",
+    headline: str = "",
+) -> list[dict[str, Any]]:
     clean_subj = subject_name.strip()
-    search_query = f"{clean_subj} cricket player match" if clean_subj else f"{query_fallback} cricket"
+    ctx = _extract_context_hint(headline, clean_subj)
+    queries: list[str] = []
+    if clean_subj:
+        if ctx:
+            queries.append(f"{clean_subj} {ctx} cricket match photo")
+        queries.append(f"{clean_subj} bowling batting cricket action")
+        queries.append(f"{clean_subj} cricket match")
+    elif query_fallback:
+        queries.append(f"{query_fallback} cricket match photo")
+
     last_name = clean_subj.split()[-1].lower() if clean_subj else ""
 
     try:
@@ -476,58 +908,69 @@ def collect_ddgs_candidates(subject_name: str, query_fallback: str = "") -> list
         print("[stage2_ddgs] WARN: ddgs not installed; skipping.", file=sys.stderr)
         return []
 
-    raw_results: list[dict[str, Any]] = []
-    # Test backend='duckduckgo' first as requested; note ddgs 9.16.1+primp 2.0.2 may hit malformed headers
-    for backend in ("duckduckgo", "auto"):
-        try:
-            with DDGS(timeout=10) as ddgs:
-                raw_results = list(
-                    ddgs.images(
-                        query=search_query,
-                        type_image="photo",
-                        safesearch="moderate",
-                        size="Large",
-                        max_results=15,
-                        backend=backend,
-                    )
-                )
-            if raw_results:
-                print(f"[stage2_ddgs] Got {len(raw_results)} raw results using backend='{backend}'")
-                break
-        except Exception as exc:
-            print(f"[stage2_ddgs] backend='{backend}' failed ({type(exc).__name__}: {exc})", file=sys.stderr)
-
+    seen_urls: set[str] = set()
     candidates: list[dict[str, Any]] = []
-    for r in raw_results:
-        title = str(r.get("title") or "")
-        img_url = str(r.get("image") or "")
-        page_url = str(r.get("url") or "")
-        src_domain = str(r.get("source") or "")
-        w = int(r.get("width") or 0)
-        h = int(r.get("height") or 0)
 
-        if not img_url:
-            continue
-        if _is_junk_ddgs_candidate(title, img_url, page_url):
-            print(f"[stage2_ddgs] Pre-filter reject (junk/stock): src={src_domain} title='{title[:55]}'")
-            continue
-        haystack = f"{title} {img_url} {page_url}".lower()
-        if last_name and last_name not in haystack:
-            print(f"[stage2_ddgs] Pre-filter reject (missing '{last_name}'): src={src_domain} title='{title[:55]}'")
-            continue
-        if w and w < 600:
-            print(f"[stage2_ddgs] Pre-filter reject (small {w}x{h}): src={src_domain}")
-            continue
+    for search_query in queries:
+        if len(candidates) >= MAX_DDGS_CANDIDATES:
+            break
+        raw_results: list[dict[str, Any]] = []
+        # Test backend='duckduckgo' first as requested; fallback to 'auto'
+        for backend in ("duckduckgo", "auto"):
+            try:
+                with DDGS(timeout=10) as ddgs:
+                    raw_results = list(
+                        ddgs.images(
+                            query=search_query,
+                            type_image="photo",
+                            safesearch="moderate",
+                            size="Large",
+                            max_results=12,
+                            backend=backend,
+                        )
+                    )
+                if raw_results:
+                    print(f"[stage2_ddgs] Query '{search_query}' -> {len(raw_results)} raw results (backend='{backend}')")
+                    break
+            except Exception as exc:
+                print(f"[stage2_ddgs] backend='{backend}' failed for '{search_query}' ({type(exc).__name__}: {exc})", file=sys.stderr)
 
-        candidates.append({
-            "source": "ddgs",
-            "url": img_url,
-            "min_width": 600,
-            "title": title,
-            "ddgs_source": src_domain,
-        })
+        for r in raw_results:
+            title = str(r.get("title") or "")
+            img_url = str(r.get("image") or "")
+            page_url = str(r.get("url") or "")
+            src_domain = str(r.get("source") or "")
+            w = int(r.get("width") or 0)
+            h = int(r.get("height") or 0)
 
-    print(f"[stage2_ddgs] {len(candidates)} candidate(s) passed strict pre-filter for '{search_query}'")
+            norm_u = normalize_photo_url(img_url)
+            if not img_url or norm_u in seen_urls:
+                continue
+            if _is_junk_ddgs_candidate(title, img_url, page_url):
+                print(f"[stage2_ddgs] Pre-filter reject (junk/stock): src={src_domain} title='{title[:55]}'")
+                continue
+            haystack = f"{title} {img_url} {page_url}".lower()
+            if last_name and last_name not in haystack:
+                print(f"[stage2_ddgs] Pre-filter reject (missing '{last_name}'): src={src_domain} title='{title[:55]}'")
+                continue
+            if w and w < 600:
+                print(f"[stage2_ddgs] Pre-filter reject (small {w}x{h}): src={src_domain}")
+                continue
+
+            seen_urls.add(norm_u)
+            candidates.append({
+                "source": "ddgs",
+                "url": img_url,
+                "min_width": 600,
+                "title": title,
+                "ddgs_source": src_domain,
+                "headers": STANDARD_HEADERS,
+                "is_action_priority": True,
+            })
+            if len(candidates) >= MAX_DDGS_CANDIDATES:
+                break
+
+    print(f"[stage2_ddgs] {len(candidates)} match/action candidate(s) passed strict pre-filter")
     return candidates[:MAX_DDGS_CANDIDATES]
 
 
@@ -539,23 +982,44 @@ def _cache_dir_for(subject_name: str) -> Path:
     return PHOTO_CACHE_DIR / _slugify(subject_name)
 
 
-def load_cached_verified_photo(subject_name: str) -> dict[str, Any] | None:
+def load_cached_verified_photo(
+    subject_name: str,
+    used_photos: set[str] | None = None,
+    *,
+    action_only: bool = True,
+) -> dict[str, Any] | None:
     if not subject_name.strip():
         return None
+    used = used_photos or set()
     cdir = _cache_dir_for(subject_name)
     meta_path = cdir / "index.json"
     if not meta_path.exists():
         return None
     try:
         entries = json.loads(meta_path.read_text(encoding="utf-8"))
-        valid = [e for e in entries if (cdir / e["file"]).exists()]
+        valid = []
+        for e in entries:
+            if not (cdir / e["file"]).exists():
+                continue
+            norm_u = normalize_photo_url(str(e.get("source_url") or ""))
+            if norm_u and norm_u in used:
+                continue
+            if action_only and not e.get("is_match_action", False):
+                continue
+            valid.append(e)
         if not valid:
             return None
-        # Pick least-recently-used verified frame so repeat stories vary visually
-        valid.sort(key=lambda e: float(e.get("last_used", 0.0)))
+        # Prefer match/action + highest action_score, then least-recently-used
+        valid.sort(
+            key=lambda e: (
+                0 if e.get("is_match_action", False) else 1,
+                -float(e.get("action_score", 0.0)),
+                float(e.get("last_used", 0.0)),
+            )
+        )
         chosen = valid[0]
         chosen["last_used"] = time.time()
-        meta_path.write_text(json.dumps(valid, indent=2, ensure_ascii=False), encoding="utf-8")
+        meta_path.write_text(json.dumps(entries, indent=2, ensure_ascii=False), encoding="utf-8")
         return {
             **chosen,
             "path": cdir / chosen["file"],
@@ -582,14 +1046,23 @@ def save_verified_photo_to_cache(
     except Exception:
         entries = []
 
-    # Avoid caching duplicate URLs
-    if any(e.get("source_url") == meta.get("source_url") for e in entries):
+    norm_new = normalize_photo_url(str(meta.get("source_url") or ""))
+    if any(normalize_photo_url(str(e.get("source_url") or "")) == norm_new for e in entries):
         return None
     if len(entries) >= MAX_CACHED_PER_PLAYER:
-        return None
+        # Evict oldest non-action portrait if we're adding a verified match/action photo
+        if meta.get("is_match_action"):
+            portrait_idxs = [i for i, e in enumerate(entries) if not e.get("is_match_action")]
+            if portrait_idxs:
+                victim = entries.pop(portrait_idxs[0])
+                (cdir / victim["file"]).unlink(missing_ok=True)
+            else:
+                return None
+        else:
+            return None
 
     ext = ".png" if mime_type == "image/png" else (".webp" if mime_type == "image/webp" else ".jpg")
-    filename = f"v{len(entries) + 1}_{int(time.time())}{ext}"
+    filename = f"v{int(time.time())}_{random.randint(100,999)}{ext}"
     dest = cdir / filename
     dest.write_bytes(image_bytes)
     entries.append({
@@ -603,7 +1076,126 @@ def save_verified_photo_to_cache(
 
 
 # ---------------------------------------------------------------------------
-# End-to-End Verified Photo Selector
+# Priority 2: Serper.dev /images (same-day tbs="qdr:d" with broader fallback)
+# ---------------------------------------------------------------------------
+
+def collect_serper_candidates(
+    subject_name: str,
+    *,
+    headline: str = "",
+    image_query: str = "",
+    used_photos: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Query Serper.dev /images for fresh same-day cricket action photos.
+
+    1. First attempts POST https://google.serper.dev/images with tbs="qdr:d".
+    2. Falls back to a broader query WITHOUT tbs ONLY if qdr:d returns 0 clean results.
+    Never logs SERPER_API_KEY and always wraps HTTP errors with redact_secrets().
+    """
+    api_key = (os.getenv("SERPER_API_KEY") or "").strip()
+    if not api_key:
+        print("[priority2_serper] SERPER_API_KEY not set; skipping Serper.dev image search.")
+        return []
+
+    clean_subj = subject_name.strip()
+    ctx = _extract_context_hint(headline, clean_subj)
+    if clean_subj and ctx:
+        q_primary = f"{clean_subj} {ctx} cricket action"
+    elif clean_subj:
+        q_primary = f"{clean_subj} cricket action"
+    else:
+        q_primary = f"{image_query or headline} cricket action".strip()
+
+    q_broader = f"{clean_subj} cricket match photo" if clean_subj else q_primary
+    last_name = clean_subj.split()[-1].lower() if clean_subj else ""
+    used = used_photos or set()
+    headers = {"X-API-KEY": api_key, "Content-Type": "application/json"}
+
+    def _run_query(payload: dict[str, Any], label: str) -> list[dict[str, Any]]:
+        try:
+            resp = requests.post(
+                "https://google.serper.dev/images",
+                headers=headers,
+                json=payload,
+                timeout=15,
+            )
+            if not resp.ok:
+                print(
+                    f"[priority2_serper] {label} HTTP {resp.status_code}: "
+                    f"{redact_secrets(resp.text, max_len=180)}",
+                    file=sys.stderr,
+                )
+                return []
+            data = resp.json() if resp.content else {}
+            raw_images = data.get("images") if isinstance(data, dict) else []
+            if not isinstance(raw_images, list):
+                return []
+        except Exception as exc:
+            print(
+                f"[priority2_serper] {label} error ({type(exc).__name__}: "
+                f"{redact_secrets(exc, max_len=180)})",
+                file=sys.stderr,
+            )
+            return []
+
+        kept: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for r in raw_images:
+            if not isinstance(r, dict):
+                continue
+            img_url = str(r.get("imageUrl") or "").strip()
+            title = str(r.get("title") or "").strip()
+            page_url = str(r.get("link") or "").strip()
+            src_domain = str(r.get("domain") or r.get("source") or "").strip()
+            try:
+                w = int(r.get("imageWidth") or 0)
+                h = int(r.get("imageHeight") or 0)
+            except Exception:
+                w, h = 0, 0
+
+            norm_u = normalize_photo_url(img_url)
+            if not img_url or norm_u in seen:
+                continue
+            if norm_u in used:
+                print(f"[fetch_photo] Skip already-used photo (serper:{label}): {img_url}")
+                continue
+            if _is_junk_ddgs_candidate(title, img_url, page_url):
+                print(f"[priority2_serper] Pre-filter reject (junk/stock): src={src_domain} title='{title[:55]}'")
+                continue
+            haystack = f"{title} {img_url} {page_url}".lower()
+            if last_name and last_name not in haystack:
+                print(f"[priority2_serper] Pre-filter reject (missing '{last_name}'): src={src_domain} title='{title[:55]}'")
+                continue
+            if w and w < 600:
+                print(f"[priority2_serper] Pre-filter reject (small {w}x{h}): src={src_domain}")
+                continue
+
+            seen.add(norm_u)
+            kept.append({
+                "source": "serper",
+                "url": img_url,
+                "min_width": 600,
+                "title": title,
+                "serper_source": src_domain,
+                "headers": STANDARD_HEADERS,
+                "is_action_priority": True,
+                "serper_bucket": label,
+            })
+
+        print(f"[priority2_serper] {label} query='{payload.get('q')}' -> {len(kept)} clean candidate(s) (from {len(raw_images)} raw)")
+        return kept
+
+    # Step 2a: same-day (tbs="qdr:d")
+    results = _run_query({"q": q_primary, "tbs": "qdr:d", "num": 10}, "qdr:d")
+    # Step 2b: broader fallback WITHOUT tbs ONLY if qdr:d returned 0 clean results
+    if not results:
+        print("[priority2_serper] qdr:d returned 0 clean results; retrying broader query without tbs...")
+        results = _run_query({"q": q_broader, "num": 10}, "broader")
+    return results
+
+
+# ---------------------------------------------------------------------------
+# End-to-End Verified Photo Selector (P1 og:image/RSS -> P2 Serper -> P3 Fallback)
 # ---------------------------------------------------------------------------
 
 def select_verified_background(
@@ -613,63 +1205,161 @@ def select_verified_background(
     image_query: str,
     temp_bg_path: Path,
     skip_cache: bool = False,
+    article_url: str | None = None,
+    rss_image: str | None = None,
 ) -> dict[str, Any]:
-    """Run Stage 0 (verified cache) -> Stage 1 (Wiki/Commons) -> Stage 2 (ddgs),
-    requiring Stage 3 Gemini Vision approval on EVERY uncached candidate.
+    """Select a NEVER-REUSED, Gemini-verified background photo.
+
+    Strict priority order:
+      Priority 1 — Source article og:image (or RSS <media:content> / <enclosure>)
+      Priority 2 — Serper.dev /images (tbs="qdr:d", then broader query without tbs)
+      Priority 3 — Cached match/action -> DDGS -> Wikimedia Commons -> Wikipedia lead
+                   portrait (or unused cached portrait)
+
+    Every candidate URL already in output/used_photos.json is filtered out BEFORE
+    downloading or Gemini Vision verification.
     """
-    if not skip_cache:
-        cached = load_cached_verified_photo(subject_name)
-        if cached:
-            print(
-                f"[make_post] Using Gemini-verified cached photo for '{subject_name}': "
-                f"{cached['file']} (orig={cached.get('orig_source') or cached['photo_source']})"
-            )
-            return cached
+    used_photos = set(load_used_photos())
+    if used_photos:
+        print(f"[used_photos] Loaded {len(used_photos)} previously published photo URL(s) to exclude")
 
-    wiki_candidates = collect_wikimedia_candidates(subject_name)
-    ddgs_candidates = [] if len(wiki_candidates) >= MAX_WIKI_CANDIDATES else None
+    def _filter_unused(cands: list[dict[str, Any]], label: str) -> list[dict[str, Any]]:
+        kept: list[dict[str, Any]] = []
+        for c in cands:
+            norm = normalize_photo_url(c.get("url", ""))
+            if norm and norm in used_photos:
+                print(f"[fetch_photo] Skip already-used photo ({label}): {c.get('url')}")
+                continue
+            kept.append(c)
+        return kept
 
-    for stage_name, candidates in [("stage1", wiki_candidates)]:
+    best_portrait_fallback: dict[str, Any] | None = None
+    best_portrait_bytes: tuple[bytes, str] | None = None
+
+    def _try_candidates(candidates: list[dict[str, Any]], max_tries: int) -> dict[str, Any] | None:
+        nonlocal best_portrait_fallback, best_portrait_bytes
+        tries = 0
         for cand in candidates:
+            if tries >= max_tries:
+                break
             dl = _download_bytes_and_dims(
                 cand["url"],
-                headers=WIKI_HEADERS,
+                headers=cand.get("headers", STANDARD_HEADERS),
                 min_width=cand["min_width"],
-                timeout=15,
+                timeout=12,
             )
             if not dl:
                 continue
             img_bytes, mime, w, h = dl
+            tries += 1
+            if cand["source"] == "ddgs":
+                src_label = f"ddgs:{cand.get('ddgs_source', '')}"
+            elif cand["source"] == "serper":
+                src_label = f"serper:{cand.get('serper_bucket', '')}:{cand.get('serper_source', '')}"
+            else:
+                src_label = cand["source"]
+
             ok, verdict = verify_candidate_with_vision(
                 image_bytes=img_bytes,
                 mime_type=mime,
                 subject_name=subject_name,
                 headline=headline,
-                source_label=cand["source"],
+                source_label=src_label,
                 source_url=cand["url"],
             )
-            if ok:
+            if not ok:
+                continue
+
+            meta = {
+                "photo_source": cand["source"],
+                "orig_source": src_label,
+                "source_url": cand["url"],
+                "dimensions": f"{w}x{h}",
+                "what_is_pictured": verdict.get("what_is_pictured", ""),
+                "confidence": verdict.get("confidence", 0.0),
+                "is_match_action": bool(verdict.get("is_match_action", False)),
+                "photo_style": str(verdict.get("photo_style", "other")),
+                "action_score": float(verdict.get("action_score", 0.0)),
+            }
+            save_verified_photo_to_cache(subject_name, img_bytes, mime, meta)
+
+            if meta["is_match_action"]:
                 temp_bg_path.write_bytes(img_bytes)
-                meta = {
-                    "photo_source": cand["source"],
-                    "orig_source": cand["source"],
-                    "source_url": cand["url"],
-                    "dimensions": f"{w}x{h}",
-                    "what_is_pictured": verdict.get("what_is_pictured", ""),
-                    "confidence": verdict.get("confidence", 0.0),
-                }
-                save_verified_photo_to_cache(subject_name, img_bytes, mime, meta)
                 return {**meta, "path": temp_bg_path}
 
-    # Stage 2 fallback: strictly filtered ddgs
-    if ddgs_candidates is None:
-        ddgs_candidates = collect_ddgs_candidates(subject_name, image_query)
-    for cand in ddgs_candidates:
+            if best_portrait_fallback is None or meta["action_score"] > best_portrait_fallback.get("action_score", 0.0):
+                best_portrait_fallback = meta
+                best_portrait_bytes = (img_bytes, mime)
+        return None
+
+    # ---- PRIORITY 1: Source article og:image / RSS <media:content> or <enclosure> ----
+    p1_candidates: list[dict[str, Any]] = []
+    if rss_image and rss_image.strip().startswith(("http://", "https://")):
+        raw_rss_img = rss_image.strip()
+        if not _is_junk_ddgs_candidate("", raw_rss_img, "") and not raw_rss_img.lower().endswith(".svg"):
+            p1_candidates.append({
+                "source": "rss_media",
+                "url": raw_rss_img,
+                "min_width": 600,
+                "title": "RSS media image",
+                "headers": STANDARD_HEADERS,
+                "is_action_priority": True,
+            })
+    if article_url:
+        p1_candidates.extend(fetch_article_og_candidates(article_url))
+    p1_candidates = _filter_unused(p1_candidates, "priority1_article_og")
+    if p1_candidates:
+        hit = _try_candidates(p1_candidates, max_tries=2)
+        if hit:
+            return hit
+
+    # ---- PRIORITY 2: Serper.dev /images (tbs="qdr:d", then broader without tbs) ----
+    p2_candidates = collect_serper_candidates(
+        subject_name,
+        headline=headline,
+        image_query=image_query,
+        used_photos=used_photos,
+    )
+    if p2_candidates:
+        hit = _try_candidates(p2_candidates, max_tries=MAX_ACTION_VISION_TRIES)
+        if hit:
+            return hit
+
+    # ---- PRIORITY 3: Existing cached action -> DDGS -> Wikimedia Commons -> Wikipedia lead ----
+    if not skip_cache:
+        cached_action = load_cached_verified_photo(subject_name, used_photos, action_only=True)
+        if cached_action:
+            print(
+                f"[priority3_cache] Using unused verified cached ACTION photo for '{subject_name}': "
+                f"{cached_action['file']} (url={cached_action.get('source_url')})"
+            )
+            return cached_action
+
+    p3_candidates: list[dict[str, Any]] = []
+    p3_candidates.extend(_filter_unused(collect_ddgs_candidates(subject_name, image_query, headline=headline), "ddgs"))
+    p3_candidates.extend(_filter_unused(collect_wikimedia_commons_candidates(subject_name), "commons"))
+    if p3_candidates:
+        hit = _try_candidates(p3_candidates, max_tries=MAX_ACTION_VISION_TRIES)
+        if hit:
+            return hit
+
+    # If a clean non-action photo passed across P1/P2/P3, prefer it over Wikipedia lead
+    if best_portrait_fallback is not None and best_portrait_bytes is not None:
+        print(
+            f"[make_post] No match/action photo passed Vision; using best verified non-action photo "
+            f"({best_portrait_fallback['photo_source']}, style={best_portrait_fallback['photo_style']})"
+        )
+        temp_bg_path.write_bytes(best_portrait_bytes[0])
+        return {**best_portrait_fallback, "path": temp_bg_path}
+
+    # LAST RESORT: Wikipedia lead portrait (never reused if already in used_photos.json)
+    wiki_lead = _filter_unused(collect_wikipedia_lead_candidates(subject_name), "wikipedia_lead")
+    for cand in wiki_lead:
         dl = _download_bytes_and_dims(
             cand["url"],
-            headers=STANDARD_HEADERS,
+            headers=WIKI_HEADERS,
             min_width=cand["min_width"],
-            timeout=10,
+            timeout=15,
         )
         if not dl:
             continue
@@ -679,23 +1369,35 @@ def select_verified_background(
             mime_type=mime,
             subject_name=subject_name,
             headline=headline,
-            source_label=f"ddgs:{cand.get('ddgs_source', '')}",
+            source_label="wikipedia_lead",
             source_url=cand["url"],
         )
         if ok:
             temp_bg_path.write_bytes(img_bytes)
             meta = {
-                "photo_source": "ddgs",
-                "orig_source": f"ddgs:{cand.get('ddgs_source', '')}",
+                "photo_source": "wikipedia_lead",
+                "orig_source": "wikipedia_lead",
                 "source_url": cand["url"],
                 "dimensions": f"{w}x{h}",
                 "what_is_pictured": verdict.get("what_is_pictured", ""),
                 "confidence": verdict.get("confidence", 0.0),
+                "is_match_action": bool(verdict.get("is_match_action", False)),
+                "photo_style": str(verdict.get("photo_style", "portrait_headshot")),
+                "action_score": float(verdict.get("action_score", 0.0)),
             }
             save_verified_photo_to_cache(subject_name, img_bytes, mime, meta)
             return {**meta, "path": temp_bg_path}
 
-    print("[make_post] WARN: No candidate passed Gemini Vision verification; falling back to gradient.")
+    if not skip_cache:
+        cached_any = load_cached_verified_photo(subject_name, used_photos, action_only=False)
+        if cached_any:
+            print(
+                f"[make_post] Falling back to unused cached portrait for '{subject_name}': "
+                f"{cached_any['file']} (url={cached_any.get('source_url')})"
+            )
+            return cached_any
+
+    print("[make_post] WARN: No unused candidate passed Gemini Vision verification; falling back to gradient.")
     return {
         "path": None,
         "photo_source": "gradient",
@@ -703,6 +1405,9 @@ def select_verified_background(
         "dimensions": "0x0",
         "what_is_pictured": "none_verified",
         "confidence": 0.0,
+        "is_match_action": False,
+        "photo_style": "none",
+        "action_score": 0.0,
     }
 
 
@@ -794,6 +1499,8 @@ def main() -> int:
     parser.add_argument("--text", type=str, default=None, help="Manual story text override.")
     parser.add_argument("--source", type=str, default=None, help="Source credit name.")
     parser.add_argument("--source-image", type=str, default=None, help="Source IG image URL/path for Vision OCR ONLY.")
+    parser.add_argument("--article-url", type=str, default=None, help="Optional source article URL to extract a clean og:image match photo.")
+    parser.add_argument("--rss-image", type=str, default=None, help="Optional RSS <media:content> / <enclosure> image URL.")
     parser.add_argument("--subject", type=str, default=None, help="Optional explicit subject_name override.")
     parser.add_argument("--headline", type=str, default=None, help="Optional explicit headline override.")
     parser.add_argument("--skip-cache", action="store_true", help="Bypass output/photo_cache and fetch fresh.")
@@ -838,6 +1545,8 @@ def main() -> int:
             image_query=image_query,
             temp_bg_path=temp_bg,
             skip_cache=args.skip_cache,
+            article_url=args.article_url,
+            rss_image=args.rss_image,
         )
         photo_source = selected["photo_source"]
         what_pictured = str(selected.get("what_is_pictured") or "").strip()
@@ -864,6 +1573,9 @@ def main() -> int:
             "dimensions": selected.get("dimensions", ""),
             "what_is_pictured": what_pictured,
             "confidence": selected.get("confidence", 0.0),
+            "is_match_action": bool(selected.get("is_match_action", False)),
+            "photo_style": str(selected.get("photo_style", "")),
+            "action_score": float(selected.get("action_score", 0.0)),
             "image_query": image_query,
             "alt_text": final_alt,
             "poll_question_options": copy.get("poll_question_options"),

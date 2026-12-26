@@ -76,6 +76,9 @@ jobs:
       GIST_ID: ${{ secrets.GIST_ID }}
       GH_GIST_TOKEN: ${{ secrets.GH_GIST_TOKEN }}
 
+      # Same-day Match Photo Search (Serper.dev /images)
+      SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
+
       # Reel Safe-Zone Layout
       REEL_TOP_MARGIN: "185"
       REEL_BOTTOM_MARGIN: "410"

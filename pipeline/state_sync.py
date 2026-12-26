@@ -50,6 +50,7 @@ SYNC_FILES = [
     "used_stories.json",
     "used_urls.json",
     "used_videos.json",
+    "used_photos.json",
     "reel_candidates.json",
     "provider_usage.json",
     "publish_log.jsonl",
@@ -60,6 +61,7 @@ MAX_FILE_BYTES = 900 * 1024  # 900 KB hard ceiling (GitHub Gist caps at 1 MB)
 MAX_PUBLISH_LOG_LINES = 500
 MAX_USED_SHORTCODES = 500
 MAX_USED_VIDEOS = 200
+MAX_USED_PHOTOS = 300
 GITHUB_API_VERSION = "2026-03-10"
 
 
@@ -124,6 +126,26 @@ def trim_state_files() -> None:
                     print(f"[state_sync] Trimmed used_videos.json -> {MAX_USED_VIDEOS} max IDs")
         except Exception as exc:
             print(f"[state_sync] WARN: could not trim used_videos.json ({redact_secrets(exc, max_len=180)})", file=sys.stderr)
+
+    # 4. used_photos.json -> used_urls[-300:]
+    photos_path = OUTPUT_DIR / "used_photos.json"
+    if photos_path.exists():
+        try:
+            data = json.loads(photos_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                urls = data.get("used_urls")
+                if isinstance(urls, list) and len(urls) > MAX_USED_PHOTOS:
+                    data["used_urls"] = urls[-MAX_USED_PHOTOS:]
+                    photos_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+                    print(f"[state_sync] Trimmed used_photos.json -> {MAX_USED_PHOTOS} max URLs")
+            elif isinstance(data, list) and len(data) > MAX_USED_PHOTOS:
+                photos_path.write_text(
+                    json.dumps({"used_urls": data[-MAX_USED_PHOTOS:]}, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                print(f"[state_sync] Trimmed used_photos.json -> {MAX_USED_PHOTOS} max URLs")
+        except Exception as exc:
+            print(f"[state_sync] WARN: could not trim used_photos.json ({redact_secrets(exc, max_len=180)})", file=sys.stderr)
 
 
 def cmd_pull() -> int:

@@ -63,6 +63,7 @@ try:
     )
     from pipeline.publish_ig import get_quota_status
     from pipeline.security import redact_secrets
+    from pipeline.make_post import check_subject_story_cooldown, record_used_photo
 except ImportError:
     from dedup import (
         append_publish_log,
@@ -81,6 +82,7 @@ except ImportError:
     )
     from publish_ig import get_quota_status
     from security import redact_secrets
+    from make_post import check_subject_story_cooldown, record_used_photo
 
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
 MEDIA_ID_RE = re.compile(r"PUBLISHED media_id=([A-Za-z0-9_-]+)")
@@ -305,6 +307,13 @@ def run_posts_group(
             save_used_ig_post(sc, {"type": "post", "owner": credit, "publish_status": "skipped_promo", "url": ig_url})
             continue
 
+        # Early cooldown check BEFORE make_post.py
+        early_cd = check_subject_story_cooldown(headline="", text=it["caption"])
+        if early_cd["skip"]:
+            print(f"[watch_ig] SKIP COOLDOWN (pre-check): {sc} — {early_cd['reason']}")
+            save_used_ig_post(sc, {"type": "post", "owner": credit, "publish_status": "skipped_cooldown", "url": ig_url, "reason": early_cd["reason"]})
+            continue
+
         # Early promo / duplicate check BEFORE make_post.py so promos don't waste Gemini Vision or image lookups
         early_check = check_duplicate_and_promo(
             caption=it["caption"],
@@ -354,6 +363,12 @@ def run_posts_group(
         m_meta = POST_META_RE.search(output)
         meta = json.loads(m_meta.group(1)) if m_meta else {}
 
+        # Post-LLM player/story cooldown using Gemini's exact extracted subject_name & headline
+        post_cd = check_subject_story_cooldown(
+            subject_name=str(meta.get("subject_name") or ""),
+            headline=str(meta.get("headline") or it["caption"][:120]),
+            text=it["caption"],
+        )
         # Semantic 48h dedup + promo check across caption + Vision OCR text
         dedup_res = check_duplicate_and_promo(
             caption=it["caption"],
@@ -364,7 +379,10 @@ def run_posts_group(
         )
         pub_status = "rendered_only"
         media_id = None
-        if dedup_res["skip_promo"]:
+        if post_cd["skip"]:
+            pub_status = "skipped_cooldown"
+            print(f"[watch_ig] SKIP COOLDOWN (post-LLM): {sc} — {post_cd['reason']}")
+        elif dedup_res["skip_promo"]:
             pub_status = "skipped_promo"
             print(f"[watch_ig] SKIP PROMO (Gemini): {sc} — {dedup_res['reason']}")
         elif dedup_res["is_duplicate"]:
@@ -396,6 +414,7 @@ def run_posts_group(
             "photo_source": photo_source, "publish_status": pub_status, "ig_media_id": media_id,
         })
         if media_id:
+            record_used_photo(str(meta.get("source_url") or ""))
             save_used_story(
                 headline=str(meta.get("headline") or it["caption"][:80]),
                 subject=str(meta.get("subject_name") or ""),

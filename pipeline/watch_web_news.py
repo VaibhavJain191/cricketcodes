@@ -54,6 +54,7 @@ try:
     )
     from pipeline.publish_ig import get_quota_status
     from pipeline.security import redact_secrets
+    from pipeline.make_post import check_subject_story_cooldown, record_used_photo
 except ImportError:
     from dedup import (
         append_publish_log,
@@ -65,6 +66,7 @@ except ImportError:
     )
     from publish_ig import get_quota_status
     from security import redact_secrets
+    from make_post import check_subject_story_cooldown, record_used_photo
 
 TAG_RE = re.compile(r"<[^>]+>")
 PHOTO_SOURCE_RE = re.compile(r"PHOTO_SOURCE=([a-z0-9_-]+)")
@@ -175,6 +177,12 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
         processed = 0
         for it in fresh:
             story_text = f"Headline: {it['title']}\nSummary: {it['summary']}"
+            cooldown = check_subject_story_cooldown(headline=it["title"], text=it["summary"])
+            if cooldown["skip"]:
+                print(f"[watch_web_news] SKIP COOLDOWN: {it['title']} ({cooldown['reason']})")
+                save_used_url(it["url"], {"title": it["title"], "status": "skipped_cooldown", "reason": cooldown["reason"]})
+                continue
+
             check = check_duplicate_and_promo(caption=story_text)
             if check["skip_promo"]:
                 print(f"[watch_web_news] SKIP PROMO: {it['title']} ({check['reason']})")
@@ -204,6 +212,7 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
                 "pipeline/make_post.py",
                 "--text", story_text,
                 "--source", "ESPNcricinfo",
+                "--article-url", it["url"],
                 "--output", str(out_png),
                 "--caption-out", str(out_txt),
             ]
@@ -218,9 +227,19 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
             m_meta = POST_META_RE.search(output)
             meta = json.loads(m_meta.group(1)) if m_meta else {}
 
+            # Post-LLM cooldown check using Gemini's exact extracted subject_name & headline
+            post_cd = check_subject_story_cooldown(
+                subject_name=str(meta.get("subject_name") or ""),
+                headline=str(meta.get("headline") or it["title"]),
+                text=story_text,
+            )
             pub_status = "rendered_only"
             media_id = None
-            if publish:
+            if post_cd["skip"]:
+                pub_status = "skipped_cooldown"
+                print(f"[watch_web_news] SKIP COOLDOWN (post-LLM): {it['title']} ({post_cd['reason']})")
+                append_publish_log({"shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_id": None, "status": pub_status, "url": it["url"]})
+            elif publish:
                 if photo_source == "gradient":
                     pub_status = "skipped_gradient_fallback"
                     print(f"[watch_web_news] QUALITY GATE: Skipping publish for {it['slug']} (blank gradient fallback).")
@@ -245,6 +264,7 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
 
             save_used_url(it["url"], {"title": it["title"], "status": pub_status, "ig_media_id": media_id})
             if media_id:
+                record_used_photo(str(meta.get("source_url") or ""))
                 save_used_story(
                     headline=str(meta.get("headline") or it["title"]),
                     subject=str(meta.get("subject_name") or ""),
