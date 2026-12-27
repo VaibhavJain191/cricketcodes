@@ -1,0 +1,23 @@
+{
+  "ig_hashtags": [
+    "viratkohli",
+    "rohitsharma",
+    "msdhoni",
+    "indiancricket",
+    "cricketnews",
+    "bbl"
+  ],
+  "player_watch": [
+    "Virat Kohli",
+    "Rohit Sharma",
+    "MS Dhoni",
+    "Jasprit Bumrah",
+    "Shubman Gill",
+    "Hardik Pandya",
+    "Rishabh Pant"
+  ],
+  "x_queries": [
+    "site:x.com (\"Virat Kohli\" OR \"Rohit Sharma\" OR \"MS Dhoni\") cricket",
+    "site:x.com (#IndianCricket OR #CricketTwitter OR #IPL) breaking"
+  ]
+}

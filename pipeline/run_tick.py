@@ -14,6 +14,9 @@ Schedule rules evaluated against current IST (UTC+05:30) and output/last_tick_me
   - 08:00–23:59 IST:
       * watch_ig_pages.py --once --group reels --reel-window-mins 90 --reel-min-age-mins 15 --rank-by velocity
       ONLY if >= 55 min elapsed since last_reels_utc.
+  - 09:00–22:59 IST:
+      * watch_trending.py --once --max-age-hours 6 --max-items 1
+      ONLY if >= 175 min elapsed since last_trending (~every 3h).
 
 Caps per tick: max 1 Reel + max 2 Posts (keeps runs comfortably under 10 min).
 Shared lock: output/.pipeline.lock (sets CRICKETCODES_LOCK_HELD=1 for children).
@@ -39,6 +42,7 @@ MAX_POSTS_PER_TICK = 2
 NIGHT_MIN_GAP_MINS = 55
 OFFICIAL_MIN_GAP_MINS = 115
 REELS_MIN_GAP_MINS = 55
+TRENDING_MIN_GAP_MINS = 175
 
 try:
     from pipeline.dedup import pipeline_lock
@@ -94,6 +98,8 @@ def compute_due_lanes(
             lanes.append({"name": "official", "max_age_hours": 4, "meta_key": "last_official_utc"})
         elif force_lane == "reels":
             lanes.append({"name": "reels", "meta_key": "last_reels_utc"})
+        elif force_lane == "trending":
+            lanes.append({"name": "trending", "max_age_hours": 6, "meta_key": "last_trending"})
         else:
             raise ValueError(f"Unknown force_lane: {force_lane}")
         return lanes
@@ -120,6 +126,12 @@ def compute_due_lanes(
         gap = _mins_since(meta, "last_reels_utc", now_utc)
         if gap is None or gap >= REELS_MIN_GAP_MINS:
             lanes.append({"name": "reels", "meta_key": "last_reels_utc"})
+
+    # Trending: 09:00–22:59 IST (conservative ~every 3h -> >= 175 min, capped at 1 item)
+    if 9 <= hour <= 22:
+        gap = _mins_since(meta, "last_trending", now_utc)
+        if gap is None or gap >= TRENDING_MIN_GAP_MINS:
+            lanes.append({"name": "trending", "max_age_hours": 6, "meta_key": "last_trending"})
 
     return lanes
 
@@ -155,6 +167,13 @@ def _build_lane_cmd(
             "--reel-window-mins", "90",
             "--reel-min-age-mins", "15",
             "--rank-by", "velocity",
+        ]
+    elif name == "trending":
+        cmd = [
+            sys.executable, "-u", "pipeline/watch_trending.py",
+            "--once",
+            "--max-age-hours", str(lane.get("max_age_hours", 6)),
+            "--max-items", "1",
         ]
     else:
         raise ValueError(f"Unsupported lane: {name}")
@@ -192,7 +211,7 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Print IST time, due lanes, and commands without publishing or mutating meta.")
     parser.add_argument(
         "--force-lane",
-        choices=["rss", "priority", "official", "reels"],
+        choices=["rss", "priority", "official", "reels", "trending"],
         default=None,
         help="Run a single specific lane regardless of schedule.",
     )
@@ -209,7 +228,8 @@ def main() -> int:
         f"[run_tick] Last meta: "
         f"night={meta.get('last_priority_night_utc') or 'never'}, "
         f"official={meta.get('last_official_utc') or 'never'}, "
-        f"reels={meta.get('last_reels_utc') or 'never'}"
+        f"reels={meta.get('last_reels_utc') or 'never'}, "
+        f"trending={meta.get('last_trending') or 'never'}"
     )
 
     if not lanes:

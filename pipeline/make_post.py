@@ -451,6 +451,179 @@ Return JSON ONLY with exact keys:
 
 
 # ---------------------------------------------------------------------------
+# Competition Gender & League Inference + Safe Face Framing Helpers
+# ---------------------------------------------------------------------------
+
+_OBJ_POS_RE = re.compile(
+    r"^(left|center|right|\d{1,3}(?:\.\d+)?%)\s+(top|center|bottom|\d{1,3}(?:\.\d+)?%)$",
+    re.IGNORECASE,
+)
+
+
+def infer_competition_context(headline: str, text: str = "") -> dict[str, Any]:
+    """Infer competition_gender ('mens'|'womens'|None), canonical league_name,
+    negative search exclusions, and opposite-league rejection terms.
+    """
+    blob = f" {headline or ''} {text or ''} ".lower()
+
+    # Check explicit women's leagues/terms FIRST so "WBBL" / "WPL" never match "BBL" / "IPL"
+    if re.search(r"\bwbbl\b", blob) or "women's big bash" in blob or "womens big bash" in blob:
+        return {
+            "competition_gender": "womens",
+            "league_name": "WBBL",
+            "exclude_terms": ["-men's"],
+            "opposite_keywords": ("men's big bash", "mens big bash", "men's bbl"),
+        }
+    if re.search(r"\bwpl\b", blob) or "women's premier league" in blob or "womens premier league" in blob:
+        return {
+            "competition_gender": "womens",
+            "league_name": "WPL",
+            "exclude_terms": ["-men's"],
+            "opposite_keywords": ("men's ipl", "mens ipl"),
+        }
+    if re.search(r"\b(women'?s|female|ladies|wcl|wt20|wodi|wtest)\b", blob):
+        league = ""
+        if re.search(r"\bbbl\b|big bash", blob):
+            league = "WBBL"
+        elif re.search(r"\bipl\b", blob):
+            league = "WPL"
+        elif "the hundred" in blob:
+            league = "The Hundred women's"
+        elif "ashes" in blob:
+            league = "Women's Ashes"
+        elif "world cup" in blob:
+            league = "Women's World Cup"
+        return {
+            "competition_gender": "womens",
+            "league_name": league,
+            "exclude_terms": ["-men's"],
+            "opposite_keywords": ("men's", "mens "),
+        }
+
+    # Men's domestic & franchise competitions
+    if re.search(r"\bbbl\b|big bash", blob):
+        return {
+            "competition_gender": "mens",
+            "league_name": "BBL",
+            "exclude_terms": ["-WBBL", "-women", "-womens"],
+            "opposite_keywords": ("wbbl", "women's big bash", "womens big bash", "women's", "womens", "women "),
+        }
+    if re.search(r"\bipl\b|indian premier league", blob):
+        return {
+            "competition_gender": "mens",
+            "league_name": "IPL",
+            "exclude_terms": ["-WPL", "-women", "-womens"],
+            "opposite_keywords": ("wpl", "women's premier league", "womens premier league", "women's", "womens", "women "),
+        }
+    if "vijay hazare" in blob:
+        return {
+            "competition_gender": "mens",
+            "league_name": "Vijay Hazare Trophy",
+            "exclude_terms": ["-women", "-womens"],
+            "opposite_keywords": ("wbbl", "wpl", "women's", "womens", "women "),
+        }
+    if "ranji" in blob:
+        return {
+            "competition_gender": "mens",
+            "league_name": "Ranji Trophy",
+            "exclude_terms": ["-women", "-womens"],
+            "opposite_keywords": ("wbbl", "wpl", "women's", "womens", "women "),
+        }
+    if "syed mushtaq" in blob or re.search(r"\bsmat\b", blob):
+        return {
+            "competition_gender": "mens",
+            "league_name": "Syed Mushtaq Ali Trophy",
+            "exclude_terms": ["-women", "-womens"],
+            "opposite_keywords": ("wbbl", "wpl", "women's", "womens", "women "),
+        }
+    if "sheffield shield" in blob:
+        return {
+            "competition_gender": "mens",
+            "league_name": "Sheffield Shield",
+            "exclude_terms": ["-women", "-womens"],
+            "opposite_keywords": ("wbbl", "wpl", "women's", "womens", "women "),
+        }
+    if re.search(r"\b(psl|cpl|sa20|ilt20|mlc|wtc|world test championship)\b", blob):
+        m = re.search(r"\b(psl|cpl|sa20|ilt20|mlc|wtc|world test championship)\b", blob)
+        league = (m.group(1) or "").upper() if m else ""
+        if league == "WORLD TEST CHAMPIONSHIP":
+            league = "WTC"
+        return {
+            "competition_gender": "mens",
+            "league_name": league,
+            "exclude_terms": ["-women", "-womens"],
+            "opposite_keywords": ("wbbl", "wpl", "women's", "womens", "women "),
+        }
+    if re.search(r"\bmen'?s\b", blob):
+        return {
+            "competition_gender": "mens",
+            "league_name": "",
+            "exclude_terms": ["-women", "-womens"],
+            "opposite_keywords": ("wbbl", "wpl", "women's", "womens", "women "),
+        }
+
+    return {
+        "competition_gender": None,
+        "league_name": "",
+        "exclude_terms": [],
+        "opposite_keywords": (),
+    }
+
+
+def _has_opposite_league_keyword(title: str, image_url: str, page_url: str, comp_ctx: dict[str, Any] | None) -> str | None:
+    if not comp_ctx:
+        return None
+    opp = comp_ctx.get("opposite_keywords") or ()
+    if not opp:
+        return None
+    blob = f" {title} {image_url} {page_url} ".lower()
+    for kw in opp:
+        if kw in blob:
+            return kw
+    return None
+
+
+def _compute_safe_object_position(
+    raw_pos: str | None,
+    face_box: Any,
+) -> tuple[str, list[float] | None, bool]:
+    """Return (css_object_position, normalized_face_box_0_1, edge_or_logo_collision).
+
+    Ensures faces stay cleanly framed with top headroom above the headline card and
+    clear of the top-right logo badge.
+    """
+    norm_box: list[float] | None = None
+    collision = False
+    if isinstance(face_box, (list, tuple)) and len(face_box) == 4:
+        try:
+            vals = [float(v) for v in face_box]
+            # Accept either [0..1] or [0..1000]
+            if max(vals) > 1.5:
+                vals = [v / 1000.0 for v in vals]
+            ymin, xmin, ymax, xmax = [max(0.0, min(1.0, v)) for v in vals]
+            if ymax > ymin and xmax > xmin:
+                norm_box = [round(ymin, 3), round(xmin, 3), round(ymax, 3), round(xmax, 3)]
+                cx = (xmin + xmax) / 2.0
+                # Flag severely cropped face at extreme frame edges or jammed under top-right logo badge
+                if ymin <= 0.015 or xmin <= 0.015 or xmax >= 0.985 or (xmax >= 0.88 and ymin <= 0.16):
+                    collision = True
+                # Compute safe object-position biased upward so head keeps generous headroom
+                px = max(18, min(82, round(cx * 100)))
+                py = max(8, min(35, round(max(0.0, ymin - 0.06) * 100)))
+                return f"{px}% {py}%", norm_box, collision
+        except Exception:
+            norm_box = None
+
+    cleaned = re.sub(r"\s+", " ", str(raw_pos or "").strip().lower())
+    if cleaned and _OBJ_POS_RE.match(cleaned):
+        # Never allow plain 'center center' / '50% 50%' to slice heads off tall portraits
+        if cleaned in {"center center", "50% 50%"}:
+            return "center 20%", norm_box, collision
+        return cleaned, norm_box, collision
+    return "center 20%", norm_box, collision
+
+
+# ---------------------------------------------------------------------------
 # Stage 3: Mandatory Gemini Vision Verification Gate
 # ---------------------------------------------------------------------------
 
@@ -462,31 +635,60 @@ def verify_candidate_with_vision(
     headline: str,
     source_label: str,
     source_url: str,
+    competition_gender: str | None = None,
+    league_name: str = "",
 ) -> tuple[bool, dict[str, Any]]:
     """Strict Gemini Vision gate — returns (accepted, verdict_dict).
 
-    In addition to strict identity/cricket/no-watermark checks, classifies
-    `is_match_action`, `photo_style`, and `action_score` so in-game action photos
-    are strongly preferred over static headshots or studio portraits.
+    Checks:
+      - Identity, cricket context, real photo, zero unrelated objects/watermarks
+      - Match/action preference (`is_match_action`, `photo_style`, `action_score`)
+      - Strict Men's vs Women's & League consistency (`gender_or_league_conflict`)
+      - Face framing & headroom (`face_box`, `recommended_object_position`, `face_severely_cropped_or_edge`)
     """
+    gender_rule = ""
+    if competition_gender == "mens":
+        gender_rule = (
+            f"5) STRICT GENDER/LEAGUE RULE: This story is MEN'S cricket"
+            f"{f' ({league_name})' if league_name else ''}. "
+            "Set apparent_gender='womens' and gender_or_league_conflict=true if the photo shows women cricketers, "
+            "WBBL, WPL, or a women's match/uniform/branding. "
+        )
+    elif competition_gender == "womens":
+        gender_rule = (
+            f"5) STRICT GENDER/LEAGUE RULE: This story is WOMEN'S cricket"
+            f"{f' ({league_name})' if league_name else ''}. "
+            "Set apparent_gender='mens' and gender_or_league_conflict=true if the photo shows men cricketers "
+            "or a men's-only league match. "
+        )
+
     system_prompt = "You are a strict cricket photo editor. Return valid JSON ONLY."
     user_prompt = (
         f"You are a strict cricket photo editor. Subject expected: '{subject_name}'. "
-        f"Story headline: '{headline}'. Look closely at this image and respond in strict JSON: "
+        f"Story headline: '{headline}'. Expected competition: gender={competition_gender or 'any'}, "
+        f"league={league_name or 'any'}. Look closely at this image and respond in strict JSON: "
         '{"is_real_photo": bool, "matches_cricket_context": bool, '
         '"matches_subject_name_or_team": bool, "has_unrelated_object": bool, '
         '"has_heavy_watermark_or_text": bool, "is_match_action": bool, '
         '"photo_style": "match_action|celebration|training|press_event|portrait_headshot|other", '
-        '"action_score": 0.0-1.0, "confidence": 0.0-1.0, '
-        '"what_is_pictured": "short description"}. '
+        '"action_score": 0.0-1.0, "apparent_gender": "mens|womens|unclear", '
+        '"apparent_league": "string", "gender_or_league_conflict": bool, '
+        '"face_box": [ymin, xmin, ymax, xmax] or null, '
+        '"recommended_object_position": "center 20%", '
+        '"face_severely_cropped_or_edge": bool, '
+        '"confidence": 0.0-1.0, "what_is_pictured": "short description"}. '
         "Rules: "
         "1) Mark has_unrelated_object=true for food, dance, costumes, memes, cartoons, unrelated celebrities, logos, or diagrams. "
         "2) Mark has_heavy_watermark_or_text=true for stock watermarks, news headline graphics, scorecards, or embedded text overlays. "
         "3) Mark matches_subject_name_or_team=false if it clearly shows a different person/sport/object. "
-        "4) Mark is_match_action=true ONLY when the player is wearing cricket kit on the field/pitch/stadium "
+        "4) Mark is_match_action=true ONLY when players are wearing cricket kit on the field/pitch/stadium "
         "(bowling, batting, fielding, wicketkeeping, celebrating, or walking out in a match). "
         "Mark is_match_action=false for static headshots, Wikipedia mugshots, studio portraits, press conferences, or civilian clothes. "
-        "Set action_score near 1.0 for crisp on-field action/celebration photos, 0.4-0.6 for training, and <=0.25 for static portraits/press photos."
+        "Set action_score near 1.0 for crisp on-field action/celebration photos, 0.4-0.6 for training, and <=0.25 for static portraits/press photos. "
+        f"{gender_rule}"
+        "6) face_box is normalized 0.0-1.0 [ymin, xmin, ymax, xmax] around the primary player's head/face (null if wide stadium shot). "
+        "Set face_severely_cropped_or_edge=true if the player's head/face is cut off at the frame border or jammed tightly against the extreme top-right corner. "
+        "recommended_object_position should be a CSS object-position like 'center 18%' or '45% 20%' leaving generous top headroom."
     )
     try:
         verdict = call_llm_json(
@@ -500,10 +702,17 @@ def verify_candidate_with_vision(
         )
     except Exception as exc:
         print(
-            f"[verify_photo] REJECT ({source_label}) Gemini Vision error: {exc} | url={source_url}",
+            f"[verify_photo] REJECT ({source_label}) Gemini Vision error: {redact_secrets(exc, max_len=180)} | url={source_url}",
             file=sys.stderr,
         )
-        return False, {"what_is_pictured": f"vision_error: {exc}", "confidence": 0.0, "is_match_action": False, "action_score": 0.0}
+        return False, {
+            "what_is_pictured": f"vision_error: {redact_secrets(exc, max_len=120)}",
+            "confidence": 0.0,
+            "is_match_action": False,
+            "action_score": 0.0,
+            "object_position": "center 20%",
+            "face_box": None,
+        }
 
     is_real = bool(verdict.get("is_real_photo", False))
     cricket_ok = bool(verdict.get("matches_cricket_context", False))
@@ -512,6 +721,11 @@ def verify_candidate_with_vision(
     watermarked = bool(verdict.get("has_heavy_watermark_or_text", True))
     is_match_action = bool(verdict.get("is_match_action", False))
     photo_style = str(verdict.get("photo_style") or ("match_action" if is_match_action else "other")).strip()
+    apparent_gender = str(verdict.get("apparent_gender") or "unclear").strip().lower()
+    apparent_league = str(verdict.get("apparent_league") or "").strip()
+    gender_conflict_flag = bool(verdict.get("gender_or_league_conflict", False))
+    face_edge_flag = bool(verdict.get("face_severely_cropped_or_edge", False))
+
     try:
         conf = float(verdict.get("confidence", 0.0))
     except Exception:
@@ -521,6 +735,11 @@ def verify_candidate_with_vision(
     except Exception:
         action_score = 0.8 if is_match_action else 0.2
     desc = str(verdict.get("what_is_pictured", "")).strip()
+
+    object_position, norm_face_box, box_collision = _compute_safe_object_position(
+        verdict.get("recommended_object_position"),
+        verdict.get("face_box"),
+    )
 
     reasons: list[str] = []
     if not is_real:
@@ -536,12 +755,27 @@ def verify_candidate_with_vision(
     if conf < VISION_MIN_CONFIDENCE:
         reasons.append(f"low_confidence({conf:.2f}<{VISION_MIN_CONFIDENCE:.2f})")
 
+    # Hard gender / league conflict check
+    blob_check = f"{apparent_league} {desc}".lower()
+    if gender_conflict_flag:
+        reasons.append(f"gender_league_conflict(expected={competition_gender},got={apparent_gender}/{apparent_league})")
+    elif competition_gender == "mens" and (
+        apparent_gender == "womens" or any(k in blob_check for k in ("wbbl", "wpl", "women's", "womens"))
+    ):
+        reasons.append(f"gender_league_conflict(expected=mens,got={apparent_gender}/{apparent_league})")
+    elif competition_gender == "womens" and apparent_gender == "mens":
+        reasons.append(f"gender_league_conflict(expected=womens,got=mens/{apparent_league})")
+
+    # Reject severely cropped faces / top-right logo collision
+    if face_edge_flag or box_collision:
+        reasons.append("face_cropped_or_logo_collision")
+
     accepted = len(reasons) == 0
     if accepted:
         print(
             f"[verify_photo] ACCEPT ({source_label}) conf={conf:.2f} action={is_match_action} "
-            f"style={photo_style} action_score={action_score:.2f} | "
-            f"pictured='{desc}' | url={source_url}"
+            f"style={photo_style} action_score={action_score:.2f} gender={apparent_gender} "
+            f"pos='{object_position}' | pictured='{desc}' | url={source_url}"
         )
     else:
         print(
@@ -554,6 +788,10 @@ def verify_candidate_with_vision(
         "is_match_action": is_match_action,
         "photo_style": photo_style,
         "action_score": round(action_score, 2),
+        "apparent_gender": apparent_gender,
+        "apparent_league": apparent_league,
+        "object_position": object_position,
+        "face_box": norm_face_box,
         "what_is_pictured": desc,
         "rejection_reasons": reasons,
     }
@@ -888,18 +1126,29 @@ def collect_ddgs_candidates(
     subject_name: str,
     query_fallback: str = "",
     headline: str = "",
+    comp_ctx: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     clean_subj = subject_name.strip()
+    ctx_info = comp_ctx or infer_competition_context(headline, query_fallback)
+    gender = ctx_info.get("competition_gender")
+    league = str(ctx_info.get("league_name") or "").strip()
+    excl = " ".join(ctx_info.get("exclude_terms") or [])
+    gender_tok = "women's" if gender == "womens" else ("men's" if gender == "mens" else "")
     ctx = _extract_context_hint(headline, clean_subj)
+
+    qualifier = " ".join(x for x in (gender_tok, league) if x).strip()
+    suffix_excl = f" {excl}" if excl else ""
     queries: list[str] = []
     if clean_subj:
         if ctx:
-            queries.append(f"{clean_subj} {ctx} cricket match photo")
-        queries.append(f"{clean_subj} bowling batting cricket action")
-        queries.append(f"{clean_subj} cricket match")
+            queries.append(f"{clean_subj} {ctx} {qualifier} cricket match photo{suffix_excl}".strip())
+        queries.append(f"{clean_subj} {qualifier} bowling batting cricket action{suffix_excl}".strip())
+        queries.append(f"{clean_subj} {qualifier} cricket match{suffix_excl}".strip())
     elif query_fallback:
-        queries.append(f"{query_fallback} cricket match photo")
+        queries.append(f"{query_fallback} {qualifier} cricket match photo{suffix_excl}".strip())
 
+    # Dedupe queries while preserving order
+    queries = [re.sub(r"\s+", " ", q).strip() for q in dict.fromkeys(queries)]
     last_name = clean_subj.split()[-1].lower() if clean_subj else ""
 
     try:
@@ -948,6 +1197,10 @@ def collect_ddgs_candidates(
                 continue
             if _is_junk_ddgs_candidate(title, img_url, page_url):
                 print(f"[stage2_ddgs] Pre-filter reject (junk/stock): src={src_domain} title='{title[:55]}'")
+                continue
+            opp_hit = _has_opposite_league_keyword(title, img_url, page_url, ctx_info)
+            if opp_hit:
+                print(f"[stage2_ddgs] Pre-filter reject (opposite league/gender '{opp_hit}'): src={src_domain} title='{title[:55]}'")
                 continue
             haystack = f"{title} {img_url} {page_url}".lower()
             if last_name and last_name not in haystack:
@@ -1085,11 +1338,13 @@ def collect_serper_candidates(
     headline: str = "",
     image_query: str = "",
     used_photos: set[str] | None = None,
+    comp_ctx: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Query Serper.dev /images for fresh same-day cricket action photos.
 
     1. First attempts POST https://google.serper.dev/images with tbs="qdr:d".
     2. Falls back to a broader query WITHOUT tbs ONLY if qdr:d returns 0 clean results.
+    Appends men's/women's + exact league + negative exclusions (e.g., -WBBL -women).
     Never logs SERPER_API_KEY and always wraps HTTP errors with redact_secrets().
     """
     api_key = (os.getenv("SERPER_API_KEY") or "").strip()
@@ -1098,15 +1353,28 @@ def collect_serper_candidates(
         return []
 
     clean_subj = subject_name.strip()
+    ctx_info = comp_ctx or infer_competition_context(headline, image_query)
+    gender = ctx_info.get("competition_gender")
+    league = str(ctx_info.get("league_name") or "").strip()
+    excl = " ".join(ctx_info.get("exclude_terms") or [])
+    gender_tok = "women's" if gender == "womens" else ("men's" if gender == "mens" else "")
+    qualifier = " ".join(x for x in (gender_tok, league) if x).strip()
+    suffix_excl = f" {excl}" if excl else ""
+
     ctx = _extract_context_hint(headline, clean_subj)
     if clean_subj and ctx:
-        q_primary = f"{clean_subj} {ctx} cricket action"
+        q_primary = f"{clean_subj} {ctx} {qualifier} cricket action{suffix_excl}"
     elif clean_subj:
-        q_primary = f"{clean_subj} cricket action"
+        q_primary = f"{clean_subj} {qualifier} cricket action{suffix_excl}"
     else:
-        q_primary = f"{image_query or headline} cricket action".strip()
+        q_primary = f"{image_query or headline} {qualifier} cricket action{suffix_excl}"
+    q_primary = re.sub(r"\s+", " ", q_primary).strip()
 
-    q_broader = f"{clean_subj} cricket match photo" if clean_subj else q_primary
+    q_broader = re.sub(
+        r"\s+",
+        " ",
+        (f"{clean_subj} {qualifier} cricket match photo{suffix_excl}" if clean_subj else q_primary),
+    ).strip()
     last_name = clean_subj.split()[-1].lower() if clean_subj else ""
     used = used_photos or set()
     headers = {"X-API-KEY": api_key, "Content-Type": "application/json"}
@@ -1162,6 +1430,10 @@ def collect_serper_candidates(
             if _is_junk_ddgs_candidate(title, img_url, page_url):
                 print(f"[priority2_serper] Pre-filter reject (junk/stock): src={src_domain} title='{title[:55]}'")
                 continue
+            opp_hit = _has_opposite_league_keyword(title, img_url, page_url, ctx_info)
+            if opp_hit:
+                print(f"[priority2_serper] Pre-filter reject (opposite league/gender '{opp_hit}'): src={src_domain} title='{title[:55]}'")
+                continue
             haystack = f"{title} {img_url} {page_url}".lower()
             if last_name and last_name not in haystack:
                 print(f"[priority2_serper] Pre-filter reject (missing '{last_name}'): src={src_domain} title='{title[:55]}'")
@@ -1207,6 +1479,7 @@ def select_verified_background(
     skip_cache: bool = False,
     article_url: str | None = None,
     rss_image: str | None = None,
+    story_text: str = "",
 ) -> dict[str, Any]:
     """Select a NEVER-REUSED, Gemini-verified background photo.
 
@@ -1216,9 +1489,15 @@ def select_verified_background(
       Priority 3 — Cached match/action -> DDGS -> Wikimedia Commons -> Wikipedia lead
                    portrait (or unused cached portrait)
 
+    Enforces strict men's vs women's & league matching and safe face framing.
     Every candidate URL already in output/used_photos.json is filtered out BEFORE
     downloading or Gemini Vision verification.
     """
+    comp_ctx = infer_competition_context(headline, f"{image_query} {story_text}")
+    comp_gender = comp_ctx.get("competition_gender")
+    comp_league = str(comp_ctx.get("league_name") or "")
+    print(f"[make_post] Competition filter: gender={comp_gender or 'any'} | league={comp_league or 'any'} | exclude={comp_ctx.get('exclude_terms') or []}")
+
     used_photos = set(load_used_photos())
     if used_photos:
         print(f"[used_photos] Loaded {len(used_photos)} previously published photo URL(s) to exclude")
@@ -1229,6 +1508,10 @@ def select_verified_background(
             norm = normalize_photo_url(c.get("url", ""))
             if norm and norm in used_photos:
                 print(f"[fetch_photo] Skip already-used photo ({label}): {c.get('url')}")
+                continue
+            opp_hit = _has_opposite_league_keyword(str(c.get("title") or ""), str(c.get("url") or ""), "", comp_ctx)
+            if opp_hit:
+                print(f"[fetch_photo] Skip opposite league/gender '{opp_hit}' ({label}): {c.get('url')}")
                 continue
             kept.append(c)
         return kept
@@ -1266,6 +1549,8 @@ def select_verified_background(
                 headline=headline,
                 source_label=src_label,
                 source_url=cand["url"],
+                competition_gender=comp_gender,
+                league_name=comp_league,
             )
             if not ok:
                 continue
@@ -1280,6 +1565,10 @@ def select_verified_background(
                 "is_match_action": bool(verdict.get("is_match_action", False)),
                 "photo_style": str(verdict.get("photo_style", "other")),
                 "action_score": float(verdict.get("action_score", 0.0)),
+                "object_position": str(verdict.get("object_position") or "center 20%"),
+                "face_box": verdict.get("face_box"),
+                "apparent_gender": str(verdict.get("apparent_gender") or "unclear"),
+                "apparent_league": str(verdict.get("apparent_league") or ""),
             }
             save_verified_photo_to_cache(subject_name, img_bytes, mime, meta)
 
@@ -1319,6 +1608,7 @@ def select_verified_background(
         headline=headline,
         image_query=image_query,
         used_photos=used_photos,
+        comp_ctx=comp_ctx,
     )
     if p2_candidates:
         hit = _try_candidates(p2_candidates, max_tries=MAX_ACTION_VISION_TRIES)
@@ -1329,14 +1619,18 @@ def select_verified_background(
     if not skip_cache:
         cached_action = load_cached_verified_photo(subject_name, used_photos, action_only=True)
         if cached_action:
-            print(
-                f"[priority3_cache] Using unused verified cached ACTION photo for '{subject_name}': "
-                f"{cached_action['file']} (url={cached_action.get('source_url')})"
-            )
-            return cached_action
+            cached_gender = str(cached_action.get("apparent_gender") or "").lower()
+            if comp_gender and cached_gender in {"mens", "womens"} and cached_gender != comp_gender:
+                print(f"[priority3_cache] Skip cached photo due to gender conflict ({cached_gender} != {comp_gender})")
+            else:
+                print(
+                    f"[priority3_cache] Using unused verified cached ACTION photo for '{subject_name}': "
+                    f"{cached_action['file']} (url={cached_action.get('source_url')})"
+                )
+                return cached_action
 
     p3_candidates: list[dict[str, Any]] = []
-    p3_candidates.extend(_filter_unused(collect_ddgs_candidates(subject_name, image_query, headline=headline), "ddgs"))
+    p3_candidates.extend(_filter_unused(collect_ddgs_candidates(subject_name, image_query, headline=headline, comp_ctx=comp_ctx), "ddgs"))
     p3_candidates.extend(_filter_unused(collect_wikimedia_commons_candidates(subject_name), "commons"))
     if p3_candidates:
         hit = _try_candidates(p3_candidates, max_tries=MAX_ACTION_VISION_TRIES)
@@ -1371,6 +1665,8 @@ def select_verified_background(
             headline=headline,
             source_label="wikipedia_lead",
             source_url=cand["url"],
+            competition_gender=comp_gender,
+            league_name=comp_league,
         )
         if ok:
             temp_bg_path.write_bytes(img_bytes)
@@ -1384,6 +1680,10 @@ def select_verified_background(
                 "is_match_action": bool(verdict.get("is_match_action", False)),
                 "photo_style": str(verdict.get("photo_style", "portrait_headshot")),
                 "action_score": float(verdict.get("action_score", 0.0)),
+                "object_position": str(verdict.get("object_position") or "center 20%"),
+                "face_box": verdict.get("face_box"),
+                "apparent_gender": str(verdict.get("apparent_gender") or "unclear"),
+                "apparent_league": str(verdict.get("apparent_league") or ""),
             }
             save_verified_photo_to_cache(subject_name, img_bytes, mime, meta)
             return {**meta, "path": temp_bg_path}
@@ -1391,11 +1691,13 @@ def select_verified_background(
     if not skip_cache:
         cached_any = load_cached_verified_photo(subject_name, used_photos, action_only=False)
         if cached_any:
-            print(
-                f"[make_post] Falling back to unused cached portrait for '{subject_name}': "
-                f"{cached_any['file']} (url={cached_any.get('source_url')})"
-            )
-            return cached_any
+            cached_gender = str(cached_any.get("apparent_gender") or "").lower()
+            if not (comp_gender and cached_gender in {"mens", "womens"} and cached_gender != comp_gender):
+                print(
+                    f"[make_post] Falling back to unused cached portrait for '{subject_name}': "
+                    f"{cached_any['file']} (url={cached_any.get('source_url')})"
+                )
+                return cached_any
 
     print("[make_post] WARN: No unused candidate passed Gemini Vision verification; falling back to gradient.")
     return {
@@ -1408,6 +1710,8 @@ def select_verified_background(
         "is_match_action": False,
         "photo_style": "none",
         "action_score": 0.0,
+        "object_position": "center 20%",
+        "face_box": None,
     }
 
 
@@ -1428,6 +1732,7 @@ def render_post_png(
     credit: str,
     bg_path: Path | None,
     output_png: Path,
+    object_position: str = "center 20%",
 ) -> None:
     from playwright.sync_api import sync_playwright
 
@@ -1460,9 +1765,10 @@ def render_post_png(
     )
     if bg_path and bg_path.exists():
         bg_uri = bg_path.resolve().as_uri()
+        safe_pos, _, _ = _compute_safe_object_position(object_position, None)
         rendered = rendered.replace(
             '<img id="bg-image" class="post-bg-image" src="" alt="" style="display:none;" />',
-            f'<img id="bg-image" class="post-bg-image" src="{bg_uri}" alt="Cricket background" />',
+            f'<img id="bg-image" class="post-bg-image" src="{bg_uri}" alt="Cricket background" style="object-position: {html.escape(safe_pos)};" />',
         )
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -1547,6 +1853,7 @@ def main() -> int:
             skip_cache=args.skip_cache,
             article_url=args.article_url,
             rss_image=args.rss_image,
+            story_text=story_text,
         )
         photo_source = selected["photo_source"]
         what_pictured = str(selected.get("what_is_pictured") or "").strip()
@@ -1576,6 +1883,10 @@ def main() -> int:
             "is_match_action": bool(selected.get("is_match_action", False)),
             "photo_style": str(selected.get("photo_style", "")),
             "action_score": float(selected.get("action_score", 0.0)),
+            "object_position": str(selected.get("object_position") or "center 20%"),
+            "face_box": selected.get("face_box"),
+            "apparent_gender": str(selected.get("apparent_gender") or ""),
+            "apparent_league": str(selected.get("apparent_league") or ""),
             "image_query": image_query,
             "alt_text": final_alt,
             "poll_question_options": copy.get("poll_question_options"),
@@ -1591,6 +1902,7 @@ def main() -> int:
             credit=source_name,
             bg_path=selected.get("path"),
             output_png=args.output,
+            object_position=str(selected.get("object_position") or "center 20%"),
         )
     finally:
         temp_bg.unlink(missing_ok=True)

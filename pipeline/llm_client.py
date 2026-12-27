@@ -26,10 +26,11 @@ except ImportError:
     from security import redact_secrets
 
 DEFAULT_GEMINI_MODELS = [
-    "gemini-helium",
-    "gemini-4-hydrogen",
-    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-4-hydrogen",
+    "gemini-helium",
 ]
 FAILOVER_STATUS_CODES = {404, 429, 500, 502, 503, 504}
 PRIMARY_TIMEOUT_SECONDS = 20
