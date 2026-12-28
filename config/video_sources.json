@@ -38,8 +38,19 @@
     ],
     "reels": [
       "starsportsindia",
-      "sonysportsnetwork",
-      "sonylivindia"
+      "foxcricket",
+      "skysportscricket",
+      "7cricket",
+      "icc",
+      "cricketcomau",
+      "bbl",
+      "englandcricket",
+      "blackcapsnz",
+      "proteasmencsa",
+      "indiancricketteam",
+      "iplt20",
+      "cricinfo",
+      "cricbuzz"
     ]
   },
   "instagram_pages": [
@@ -50,7 +61,12 @@
     "skysportscricket",
     "cricketcomau",
     "starsportsindia",
-    "sonysportsnetwork",
-    "sonylivindia"
+    "foxcricket",
+    "7cricket",
+    "bbl",
+    "englandcricket",
+    "blackcapsnz",
+    "proteasmencsa",
+    "iplt20"
   ]
 }

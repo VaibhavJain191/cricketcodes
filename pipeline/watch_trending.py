@@ -64,7 +64,9 @@ try:
         record_usage,
     )
     from pipeline.llm_client import call_llm_json
-    from pipeline.make_post import check_subject_story_cooldown, record_used_photo
+    from pipeline.make_post import check_subject_story_cooldown, format_source_credit, record_used_photo
+    from pipeline.importance_gate import check_daily_publish_caps, score_post_importance
+    from pipeline.notify_telegram import DEFAULT_PROFILE_URL, send_telegram_teaser
     from pipeline.publish_ig import get_quota_status
     from pipeline.security import redact_secrets
 except ImportError:
@@ -89,14 +91,18 @@ except ImportError:
         record_usage,
     )
     from llm_client import call_llm_json
-    from make_post import check_subject_story_cooldown, record_used_photo
+    from make_post import check_subject_story_cooldown, format_source_credit, record_used_photo
+    from importance_gate import check_daily_publish_caps, score_post_importance
+    from notify_telegram import DEFAULT_PROFILE_URL, send_telegram_teaser
     from publish_ig import get_quota_status
     from security import redact_secrets
 
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
 PHOTO_SOURCE_RE = re.compile(r"PHOTO_SOURCE=([a-z0-9_-]+)")
+SKIP_REASON_RE = re.compile(r"SKIP_REASON=([a-z0-9_-]+)")
 POST_META_RE = re.compile(r"POST_META_JSON=(\{.*\})")
 MEDIA_ID_RE = re.compile(r"PUBLISHED media_id=([A-Za-z0-9_-]+)")
+PERMALINK_RE = re.compile(r"PERMALINK=(https?://\S+)")
 
 OBVIOUS_SPAM_PATTERNS = (
     "happy birthday",
@@ -578,10 +584,31 @@ def run_cycle(*, max_age_hours: int, max_items: int, publish: bool, dry_run: boo
                 processed += 1
                 continue
 
+            imp = score_post_importance(
+                headline=verdict["headline_summary"],
+                summary=cand["text"][:400],
+                source=cand["source"],
+                text=cand["text"],
+            )
+            imp_score = int(imp["score"])
+            if not imp["pass"]:
+                print(f"[watch_trending] SKIP LOW IMPORTANCE (score={imp_score}): {cand['url']} ({imp['reason']})")
+                if not dry_run:
+                    _mark_candidate_seen(cand, "skipped_low_importance", imp["reason"])
+                    append_publish_log({"shortcode": cand["id"], "type": f"trending_{cand['kind']}", "media_kind": "post", "importance_score": imp_score, "media_id": None, "status": "skipped_low_importance", "url": cand["url"], "owner": cand["source"]})
+                continue
+
             if publish:
+                cap = check_daily_publish_caps("post", importance_score=imp_score)
+                if not cap["allowed"]:
+                    if cap["action"] == "defer":
+                        print(f"[watch_trending] DEFER (spacing): {cand['id']} — {cap['reason']} (leaving unseen for later tick)")
+                        continue
+                    print(f"[watch_trending] CAP REACHED: {cap['reason']} — stopping cleanly.")
+                    break
                 try:
                     usage, total = get_quota_status()
-                    print(f"[watch_trending] Dynamic IG quota: {usage}/{total}")
+                    print(f"[watch_trending] Dynamic IG quota: {usage}/{total} | caps={cap['counts']}")
                     if usage >= total:
                         print("[watch_trending] Quota exhausted; stopping cleanly.")
                         break
@@ -591,10 +618,23 @@ def run_cycle(*, max_age_hours: int, max_items: int, publish: bool, dry_run: boo
             POSTS_DIR.mkdir(parents=True, exist_ok=True)
             out_png = POSTS_DIR / f"trend_{cand['id']}.png"
             out_txt = POSTS_DIR / f"trend_{cand['id']}.txt"
+            if cand["kind"] == "ig_hashtag":
+                src_type = "ig"
+                formatted_source = format_source_credit("ig", cand["source"])
+            else:
+                url_lower = str(cand.get("url") or "").lower()
+                if "x.com/" in url_lower or "twitter.com/" in url_lower:
+                    src_type = "x"
+                    formatted_source = format_source_credit("x", cand["source"] or cand["url"])
+                else:
+                    src_type = "web"
+                    formatted_source = format_source_credit("web", cand["url"] or cand["source"])
+
             cmd = [
                 sys.executable, "-u", "pipeline/make_post.py",
                 "--text", cand["text"],
-                "--source", cand["source"],
+                "--source", formatted_source,
+                "--source-type", src_type,
                 "--output", str(out_png),
                 "--caption-out", str(out_txt),
             ]
@@ -610,12 +650,30 @@ def run_cycle(*, max_age_hours: int, max_items: int, publish: bool, dry_run: boo
 
             m_src = PHOTO_SOURCE_RE.search(output)
             photo_source = m_src.group(1) if m_src else "unknown"
+            m_skip = SKIP_REASON_RE.search(output)
+            skip_reason = m_skip.group(1) if m_skip else ""
             m_meta = POST_META_RE.search(output)
             meta = json.loads(m_meta.group(1)) if m_meta else {}
+
+            if skip_reason == "no_fresh_photo" or photo_source == "none":
+                pub_status = "skipped_no_fresh_photo"
+                print(f"[watch_trending] SKIP (no fresh photo): {cand['id']} -> marking seen.")
+                _mark_candidate_seen(cand, pub_status, "no_fresh_photo", media_id=None)
+                append_publish_log({
+                    "shortcode": cand["id"],
+                    "type": f"trending_{cand['kind']}",
+                    "media_id": None,
+                    "status": pub_status,
+                    "url": cand["url"],
+                    "owner": cand["source"],
+                })
+                continue
 
             pub_status = "rendered_only"
             media_id = None
             if publish:
+                permalink = DEFAULT_PROFILE_URL
+                tg_status = "telegram_skipped"
                 if photo_source == "gradient":
                     pub_status = "skipped_gradient_fallback"
                     print(f"[watch_trending] QUALITY GATE: Skipping publish for {cand['id']} (blank gradient fallback).")
@@ -632,13 +690,30 @@ def run_cycle(*, max_age_hours: int, max_items: int, publish: bool, dry_run: boo
                     if p_rc == 0:
                         m_id = MEDIA_ID_RE.search(p_out)
                         media_id = m_id.group(1) if m_id else None
+                        m_pl = PERMALINK_RE.search(p_out)
+                        if m_pl:
+                            permalink = m_pl.group(1)
                         pub_status = "published"
                     else:
                         pub_status = "publish_error"
+                    if media_id:
+                        tg_res = send_telegram_teaser(
+                            media_kind="post",
+                            permalink=permalink,
+                            headline=str(meta.get("headline") or verdict["headline_summary"]),
+                            context=cand["text"][:220],
+                            image_path=out_png,
+                            importance_score=imp_score,
+                        )
+                        tg_status = str(tg_res.get("status") or "telegram_skipped")
                 append_publish_log({
                     "shortcode": cand["id"],
                     "type": f"trending_{cand['kind']}",
+                    "media_kind": "post",
+                    "importance_score": imp_score,
                     "media_id": media_id,
+                    "permalink": permalink if media_id else None,
+                    "telegram_status": tg_status,
                     "status": pub_status,
                     "url": cand["url"],
                     "owner": cand["source"],

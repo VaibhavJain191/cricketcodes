@@ -57,8 +57,18 @@ load_dotenv(ROOT_DIR / ".env")
 
 try:
     from pipeline.llm_client import call_llm_json
+    from pipeline.make_post import (
+        _enforce_exact_credit_line,
+        format_final_caption_with_hashtags,
+        format_source_credit,
+    )
 except ImportError:
     from llm_client import call_llm_json
+    from make_post import (
+        _enforce_exact_credit_line,
+        format_final_caption_with_hashtags,
+        format_source_credit,
+    )
 
 RSS_NS = {
     "atom": "http://www.w3.org/2005/Atom",
@@ -449,28 +459,42 @@ def download_video_if_url(video_arg: str) -> Path:
     return path
 
 
-def generate_overlay_copy(topic: str, credit: str) -> dict[str, Any]:
+def generate_overlay_copy(
+    topic: str,
+    credit: str,
+    *,
+    reel_category: str = "",
+    featured_entities: list[str] | None = None,
+    context_summary: str = "",
+) -> dict[str, Any]:
+    entities_str = ", ".join(featured_entities or []) if featured_entities else "(use source caption only)"
     system_prompt = (
-        "You are a cricket social video editor creating punchy branded overlay headlines "
-        "and SEO-optimized Instagram Reel captions. Return valid JSON ONLY."
+        "You are a cricket social video editor creating ultra-punchy 2-5 word Reel overlay hooks "
+        "and keyword-first, sendable Instagram Reel captions. Return valid JSON ONLY."
     )
-    user_prompt = f"""Create overlay copy and reach/SEO caption metadata for a cricket Reel video.
+    user_prompt = f"""Create overlay copy and 2026 reach/SEO caption metadata for a cricket Reel video.
 
 TOPIC / SOURCE CAPTION: {topic}
 CREDIT SOURCE: {credit}
+REEL CATEGORY: {reel_category or "match_highlight"}
+FEATURED ENTITIES: {entities_str}
+VERIFIED CONTEXT SUMMARY: {context_summary or topic[:180]}
 
-CAPTION RULES (CRITICAL):
-- Line 1 (<= 125 chars, shown before ...more): punchy hook front-loading the primary searchable entity (player, team, or series + key moment/stat). NO filler openers like "Watch this:" or emoji walls.
-- Line 2: 1 brief factual context sentence using natural cricket search terms.
-- Line 3: ONE natural debate/prediction/send-to-a-friend trigger question (never like-bait). If poll_question_options is non-null, this question MUST directly match those poll options (Meta polls have no separate question field).
-- Blank line + EXACTLY 5 targeted hashtags MAX: 1 series/match tag, 2 player/team tags, 1 cricket niche tag, and #CricketCodes (no hyphens/punctuation inside tags).
-- End with exact final line: Credit: {credit}
+OVERLAY HEADLINE RULE:
+- Crisp 2-5 word hook so viewers immediately understand the clip in the first 3 seconds (e.g., "STARC YORKER STUNS ROOT", "KOHLI 100 AT MCG").
+
+CAPTION RULES (CRITICAL — ZERO HIDDEN TEXT, ZERO CLICKBAIT):
+- Line 1 (<= 125 chars, shown before ...more): Lead immediately with the searchable player/team/franchise/match name + an 8-12 word factual context line grounded in VERIFIED CONTEXT SUMMARY.
+- Lines 2-3: 1-2 concise factual context lines (strictly sourced — ZERO invented stats or numbers) explaining why this moment matters.
+- Engagement / Send trigger: ONE natural debate prompt, question, or "Send this to a friend who..." line tied directly to the moment (never like-bait). If poll_question_options is non-null, this question MUST directly match those options.
+- Credit line: Exact line `Credit: {credit}` right above the hashtags.
+- Final line: 3-5 hashtags (MAX 5, never in a first comment): #CricketCodes + 2 specific player/team/franchise/tournament tags + 1-2 niche cricket tags (e.g., #CricketReels, #CricketHighlights). No hyphens/punctuation inside tags.
 
 Return JSON ONLY with exact keys:
 {{
-  "badge": "2-word badge e.g. TEAM INDIA",
-  "headline": "punchy main-point headline, 5-10 words max",
-  "audio_label": "clean label <= 60 chars e.g. 'IND vs SL · Vaibhav Sooryavanshi' or null",
+  "badge": "2-word badge e.g. MATCH MOMENT",
+  "headline": "crisp 2-5 word uppercase-ready hook",
+  "audio_label": "clean label <= 60 chars e.g. 'IND vs AUS · Jasprit Bumrah' or null",
   "poll_question_options": ["Option 1 (<=25 chars)", "Option 2 (<=25 chars)"] or null,
   "caption": "full Instagram Reel caption following all rules above"
 }}
@@ -482,9 +506,14 @@ Return JSON ONLY with exact keys:
         from publish_ig import sanitize_audio_name, sanitize_caption
 
     caption = str(data.get("caption", "")).strip()
-    credit_line = f"Credit: {credit}"
-    if not caption.endswith(credit_line):
-        caption = f"{caption}\n\n{credit_line}".strip()
+    caption = format_final_caption_with_hashtags(
+        caption,
+        "Credit",
+        credit,
+        required_tag="#CricketCodes",
+        fallback_tags=("#CricketReels", "#CricketNews"),
+        max_hashtags=5,
+    )
     data["caption"] = sanitize_caption(caption)
     data["audio_label"] = sanitize_audio_name(data.get("audio_label"))
     return data
@@ -692,6 +721,10 @@ def main() -> int:
     parser.add_argument("--max-age-hours", type=int, default=48, help="Only accept clips published within last N hours.")
     parser.add_argument("--topic", default=None, help="Topic/caption override for headline generation.")
     parser.add_argument("--credit", default=None, help="Credit override (auto-set from channel/@account if omitted).")
+    parser.add_argument("--source-type", choices=["auto", "ig", "web", "rss", "x", "yt"], default="auto", help="Source type for canonical credit formatting.")
+    parser.add_argument("--reel-category", default="", help="Verified Vision reel_category (match_highlight, player_moment, etc.).")
+    parser.add_argument("--featured-entities", default="", help="Comma-separated featured players/teams/franchises.")
+    parser.add_argument("--context-summary", default="", help="1-sentence factual context from Vision verification.")
     parser.add_argument("--clusters", type=Path, default=DEFAULT_CLUSTERS, help="Path to news_clusters.json.")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="Output MP4 path.")
     parser.add_argument("--caption-out", type=Path, default=DEFAULT_CAPTION, help="Output caption txt path.")
@@ -704,22 +737,43 @@ def main() -> int:
     if args.video:
         source_video = download_video_if_url(args.video)
         topic = args.topic or "Cricket highlight moment"
-        credit = args.credit or "Original Creator"
+        raw_credit = args.credit or "Original Creator"
+        eff_source_type = args.source_type
     elif args.source == "ig":
         source_video, auto_topic, auto_credit, used_meta, trim_seconds = auto_fetch_fresh_instagram_reel(
             max_age_hours=args.max_age_hours
         )
         topic = args.topic or auto_topic
-        credit = args.credit or auto_credit
+        raw_credit = args.credit or auto_credit
+        eff_source_type = "ig" if args.source_type == "auto" else args.source_type
     else:
         source_video, auto_topic, auto_credit, used_meta, trim_seconds = auto_fetch_fresh_youtube_clip(
             args.clusters, max_age_hours=args.max_age_hours
         )
         topic = args.topic or auto_topic
-        credit = args.credit or auto_credit
+        raw_credit = args.credit or auto_credit
+        eff_source_type = "yt" if args.source_type == "auto" else args.source_type
 
-    print(f"[make_reel_overlay] Generating headline & caption (Credit: {credit})")
-    copy = generate_overlay_copy(topic, credit)
+    # Instagram non-recommendation cutoff: skip any Reel longer than 180s
+    try:
+        from pipeline.publish_ig import probe_video_duration_ms
+    except ImportError:
+        from publish_ig import probe_video_duration_ms
+    dur_ms = probe_video_duration_ms(source_video)
+    if dur_ms is not None and dur_ms > 180_000:
+        print(f"[make_reel_overlay] SKIP_REASON=reel_too_long ({dur_ms / 1000:.1f}s > 180s cutoff)")
+        return 0
+
+    credit = format_source_credit(eff_source_type, raw_credit)
+    entities_list = [e.strip() for e in (args.featured_entities or "").split(",") if e.strip()]
+    print(f"[make_reel_overlay] Generating headline & caption (Credit: {credit}, cat={args.reel_category or 'default'})")
+    copy = generate_overlay_copy(
+        topic,
+        credit,
+        reel_category=args.reel_category,
+        featured_entities=entities_list,
+        context_summary=args.context_summary,
+    )
 
     overlay_png = render_overlay_png(
         badge=str(copy.get("badge") or "CRICKET HIGHLIGHT"),

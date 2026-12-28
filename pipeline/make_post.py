@@ -116,6 +116,217 @@ def _slugify(name: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Canonical Source Credit Formatter (reused by all lanes, cards & captions)
+# ---------------------------------------------------------------------------
+
+WEB_OUTLET_MAP: dict[str, str] = {
+    "espncricinfo.com": "ESPNcricinfo",
+    "cricinfo.com": "ESPNcricinfo",
+    "espncricinfo": "ESPNcricinfo",
+    "cricinfo": "ESPNcricinfo",
+    "cricbuzz.com": "Cricbuzz",
+    "cricbuzz": "Cricbuzz",
+    "icc-cricket.com": "ICC",
+    "icc": "ICC",
+    "bbc.com": "BBC Sport",
+    "bbc.co.uk": "BBC Sport",
+    "bbc sport": "BBC Sport",
+    "bbc cricket": "BBC Sport",
+    "bbc": "BBC Sport",
+    "cricket.com.au": "Cricket Australia",
+    "cricket australia": "Cricket Australia",
+    "wisden.com": "Wisden",
+    "wisden": "Wisden",
+    "ndtv.com": "NDTV Sports",
+    "ndtv sports": "NDTV Sports",
+    "ndtv": "NDTV Sports",
+    "skysports.com": "Sky Sports",
+    "sky sports": "Sky Sports",
+    "sky sports cricket": "Sky Sports",
+    "sportstar.thehindu.com": "Sportstar",
+    "sportstar": "Sportstar",
+    "thehindu.com": "The Hindu",
+    "indianexpress.com": "Indian Express",
+    "hindustantimes.com": "Hindustan Times",
+    "indiatimes.com": "Times of India",
+    "crictracker.com": "CricTracker",
+    "cricketaddictor.com": "Cricket Addictor",
+    "theguardian.com": "The Guardian",
+    "reuters.com": "Reuters",
+    "bcci.tv": "BCCI",
+    "ecb.co.uk": "ECB",
+    "foxsports.com.au": "Fox Sports",
+}
+_TRAILING_CREDIT_RE = re.compile(r"^\s*(?:source|credit)\s*:\s*.*$", re.IGNORECASE)
+_IG_RESERVED_PATHS = {"p", "reel", "reels", "stories", "tv", "explore", "accounts"}
+_X_RESERVED_PATHS = {"i", "search", "hashtag", "home", "explore", "intent", "share"}
+
+
+def _domain_to_outlet(raw: str) -> str:
+    candidate = raw.strip()
+    if candidate.startswith(("http://", "https://")) or candidate.lower().startswith("www.") or re.search(r"[a-z0-9-]+\.[a-z]{2,}/", candidate, re.I):
+        url_for_parse = candidate if candidate.startswith(("http://", "https://")) else f"https://{candidate}"
+        host = (urlsplit(url_for_parse).netloc or "").lower().split(":", 1)[0]
+        for prefix in ("www.", "m.", "amp.", "sports."):
+            if host.startswith(prefix):
+                host = host[len(prefix):]
+        # Exact match first, then parent domain match
+        if host in WEB_OUTLET_MAP:
+            return WEB_OUTLET_MAP[host]
+        for dom, label in WEB_OUTLET_MAP.items():
+            if "." in dom and (host == dom or host.endswith("." + dom)):
+                return label
+        root = host.split(".")[0] if host else candidate
+        return root.replace("-", " ").title() if root else "Cricket News"
+
+    cleaned = candidate.lstrip("@").strip()
+    lower = cleaned.lower()
+    if lower in WEB_OUTLET_MAP:
+        return WEB_OUTLET_MAP[lower]
+    return cleaned or "Cricket News"
+
+
+def _infer_source_type(raw_source: str) -> str:
+    s = (raw_source or "").strip()
+    lower = s.lower()
+    if "instagram.com/" in lower:
+        return "ig"
+    if "x.com/" in lower or "twitter.com/" in lower:
+        return "x"
+    if s.startswith(("http://", "https://")) or lower.startswith("www."):
+        return "web"
+    stripped = s.lstrip("@").strip()
+    if stripped.lower() in WEB_OUTLET_MAP and not s.startswith("@"):
+        return "web"
+    if stripped.lower() in WEB_OUTLET_MAP and stripped.lower() in {"espncricinfo", "cricinfo", "bbc", "bbc sport", "ndtv", "ndtv sports", "wisden"}:
+        return "web"
+    if s.startswith("@") and " " not in stripped:
+        return "ig"
+    return "web"
+
+
+def format_source_credit(source_type: str, raw_source: str) -> str:
+    """Canonical source credit formatter reused on cards, overlays, and captions.
+
+    - ig        : '@handle' (lowercase, URL/duplicate '@@' stripped)
+    - web / rss : Clean outlet name ONLY (NO '@', URL/www/paths stripped)
+    - x/twitter : '@Handle' for real X handles, or clean outlet name (no '@') for article URLs
+    """
+    raw = (raw_source or "").strip()
+    st = (source_type or "auto").strip().lower()
+    if st in {"auto", ""}:
+        st = _infer_source_type(raw)
+
+    if st == "ig":
+        if "instagram.com/" in raw.lower():
+            path_parts = [p for p in urlsplit(raw if raw.startswith("http") else f"https://{raw}").path.split("/") if p]
+            if not path_parts or path_parts[0].lower() in _IG_RESERVED_PATHS:
+                return "@instagram"
+            raw = path_parts[0]
+        handle = re.sub(r"^@+", "", raw.strip()).strip().strip("/").lower()
+        handle = re.sub(r"[^a-z0-9._]", "", handle)
+        return f"@{handle}" if handle else "@instagram"
+
+    if st in {"web", "rss", "yt"}:
+        return _domain_to_outlet(raw.lstrip("@").strip())
+
+    if st in {"x", "twitter"}:
+        lower = raw.lower()
+        if lower.startswith(("http://", "https://")) or lower.startswith("www."):
+            parsed = urlsplit(raw if lower.startswith("http") else f"https://{raw}")
+            host = (parsed.netloc or "").lower()
+            if "x.com" in host or "twitter.com" in host:
+                parts = [p for p in parsed.path.split("/") if p]
+                if parts and parts[0].lower() not in _X_RESERVED_PATHS:
+                    handle = re.sub(r"[^A-Za-z0-9_]", "", parts[0])
+                    if handle:
+                        return f"@{handle}"
+                return "X"
+            # Non-X article URL -> clean outlet name without @
+            return _domain_to_outlet(raw)
+
+        cleaned = re.sub(r"^@+", "", raw.strip()).strip()
+        if cleaned and " " not in cleaned and re.match(r"^[A-Za-z0-9_]{1,15}$", cleaned):
+            return f"@{cleaned}"
+        return _domain_to_outlet(cleaned)
+
+    return _domain_to_outlet(raw)
+
+
+def _enforce_exact_credit_line(caption: str, label: str, formatted_credit: str) -> str:
+    """Strip any Gemini-rewritten Source:/Credit: trailing line and append the exact formatted line."""
+    lines = (caption or "").rstrip().splitlines()
+    while lines and (not lines[-1].strip() or _TRAILING_CREDIT_RE.match(lines[-1])):
+        lines.pop()
+    body = "\n".join(lines).rstrip()
+    credit_line = f"{label}: {formatted_credit}"
+    return f"{body}\n\n{credit_line}".strip() if body else credit_line
+
+
+def format_final_caption_with_hashtags(
+    caption: str,
+    label: str,
+    formatted_credit: str,
+    *,
+    required_tag: str = "#CricketCodes",
+    fallback_tags: tuple[str, ...] = ("#CricketNews", "#IndianCricket"),
+    max_hashtags: int = 5,
+) -> str:
+    """Order caption strictly as:
+      1. Body (hook, context, engagement trigger)
+      2. Exact credit line (`Source:` or `Credit:`)
+      3. Final line: 3–5 unique sanitized hashtags (always including #CricketCodes, capped <= 5)
+    """
+    tag_re = re.compile(r"#[^\s#]+")
+    collected: list[str] = []
+    seen_lower: set[str] = set()
+
+    def _add_tag(raw_tag: str) -> None:
+        cleaned = re.sub(r"[^A-Za-z0-9_]", "", raw_tag.lstrip("#"))
+        if not cleaned or cleaned.isdigit():
+            return
+        low = cleaned.lower()
+        if low not in seen_lower:
+            seen_lower.add(low)
+            collected.append(f"#{cleaned}")
+
+    body_lines: list[str] = []
+    for ln in (caption or "").splitlines():
+        if _TRAILING_CREDIT_RE.match(ln):
+            continue
+        stripped = ln.strip()
+        if stripped and all(tok.startswith("#") for tok in stripped.split()):
+            for tok in stripped.split():
+                _add_tag(tok)
+            continue
+        # Extract any inline hashtags from body lines into the final hashtag line? Keep body natural, just track them
+        for tok in tag_re.findall(ln):
+            _add_tag(tok)
+        body_lines.append(ln.rstrip())
+
+    while body_lines and not body_lines[-1].strip():
+        body_lines.pop()
+    body = re.sub(r"\n{3,}", "\n\n", "\n".join(body_lines)).strip()
+
+    # Ensure branded tag (#CricketCodes) is ALWAYS present and total <= max_hashtags
+    req_clean = "#" + re.sub(r"[^A-Za-z0-9_]", "", required_tag.lstrip("#"))
+    other_tags = [t for t in collected if t.lower() != req_clean.lower()]
+    for fb in fallback_tags:
+        if len(other_tags) + 1 >= 3:
+            break
+        fb_clean = "#" + re.sub(r"[^A-Za-z0-9_]", "", fb.lstrip("#"))
+        if fb_clean.lower() != req_clean.lower() and fb_clean.lower() not in {t.lower() for t in other_tags}:
+            other_tags.append(fb_clean)
+
+    final_tags = ([req_clean] + other_tags)[:max_hashtags]
+    credit_line = f"{label}: {formatted_credit}"
+    tag_line = " ".join(final_tags)
+    if body:
+        return f"{body}\n\n{credit_line}\n{tag_line}"
+    return f"{credit_line}\n{tag_line}"
+
+
+# ---------------------------------------------------------------------------
 # Used Photos Rolling History (output/used_photos.json, last 300 URLs)
 # ---------------------------------------------------------------------------
 
@@ -408,12 +619,12 @@ SOURCE: {source_name}
 CAPTION / STORY:
 {story_text}
 
-CAPTION RULES (CRITICAL):
-- Line 1 (<= 125 chars, shown before ...more): punchy news hook front-loading the primary searchable entity (player, team, or series + key stat/event). NO filler openers like "Breaking update:", "Huge news:", or emoji walls.
-- Lines 2-3: crisp 1-2 sentence factual context/stat that adds genuine editorial value using natural cricket search terms.
-- Engagement / Send trigger line: ONE natural debate, prediction, or "Send this to a friend who..." question (never like-bait like "Double tap" or "Like if you agree"). If poll_question_options is non-null, this question MUST directly match those poll options (Meta polls have no separate question field).
-- Blank line + EXACTLY 5 targeted hashtags MAX: 1 series/match tag, 2 player/team tags, 1 cricket niche tag, and #CricketCodes (no hyphens/punctuation inside tags).
-- End with exact final line: Source: {source_name}
+CAPTION RULES (CRITICAL — 2026 REACH & SENDABILITY, ZERO HIDDEN TEXT):
+- Line 1 (<= 125 chars, shown before ...more): Lead immediately with the searchable player/team/franchise/board/match name plus a sharp hook, stat, or clear match context. NO filler openers ("Breaking update:", "Huge news:") or emoji walls.
+- Lines 2-3: 1-2 concise factual context lines (strictly sourced — ZERO invented stats or numbers) explaining why the story matters.
+- Engagement / Send trigger line: ONE natural question, debate prompt, or "Send this to a friend who..." line tied directly to the story (NO clickbait or "double-tap if you agree" bait). If poll_question_options is non-null, this question MUST directly match those options.
+- Credit line: Exact line `Source: {source_name}` right above the hashtags.
+- Final line: 3-5 hashtags (MAX 5, never in a first comment): #CricketCodes + 2 specific player/team/franchise/tournament tags + 1-2 niche cricket tags (e.g., #CricketNews, #IndianCricket). No hyphens/punctuation inside tags.
 
 Return JSON ONLY with exact keys:
 {{
@@ -423,7 +634,7 @@ Return JSON ONLY with exact keys:
   "headline": "punchy uppercase-ready headline explicitly naming subject_name, MAX 10 words",
   "subheadline": "1 crisp factual sentence (12-24 words)",
   "image_query": "clean photo search query (e.g. 'Ollie Pope England cricket')",
-  "alt_text": "80-220 chars plain-English factual match/story context ONLY (zero hashtags; NEVER invent visual actions like 'batting' or 'bowling' — our verified Vision description is prepended automatically)",
+  "alt_text": "1 concise descriptive sentence (<=220 chars) naming player, teams, match/league, and factual context (ZERO #hashtags, no keyword stuffing, never invent visual actions)",
   "poll_question_options": ["Option 1 (<=25 chars)", "Option 2 (<=25 chars)"] or null if a poll makes no sense (e.g. injury/retirement/condolence),
   "venue_hint": "detected stadium or city name, or null",
   "caption": "full Instagram caption following all rules above"
@@ -442,9 +653,14 @@ Return JSON ONLY with exact keys:
         from publish_ig import sanitize_alt_text, sanitize_caption
 
     caption = str(data.get("caption", "")).strip()
-    credit_line = f"Source: {source_name}"
-    if not caption.endswith(credit_line):
-        caption = f"{caption}\n\n{credit_line}".strip()
+    caption = format_final_caption_with_hashtags(
+        caption,
+        "Source",
+        source_name,
+        required_tag="#CricketCodes",
+        fallback_tags=("#CricketNews", "#IndianCricket"),
+        max_hashtags=5,
+    )
     data["caption"] = sanitize_caption(caption)
     data["alt_text"] = sanitize_alt_text(data.get("alt_text"))
     return data
@@ -623,6 +839,165 @@ def _compute_safe_object_position(
     return "center 20%", norm_box, collision
 
 
+DEAD_CRAWLER_HOSTS = (
+    "lookaside.instagram.com",
+    "lookaside.fbsbx.com",
+    "fbsbx.com",
+    "cdninstagram.com",
+)
+TRUSTED_MATCH_DOMAINS_QUERY = (
+    "(site:espncricinfo.com OR site:cricbuzz.com OR site:icc-cricket.com "
+    "OR site:cricket.com.au OR site:bbc.com/sport)"
+)
+SERIOUS_TONE_KEYWORDS = (
+    "ruled out", "injury", "injured", "surgery", "hospital", "illness",
+    "security", "threat", "attack", "banned", "suspended", "fined", "arrest",
+    "controversy", "retires", "retirement", "dies", "passed away", "condolence",
+    "mourns", "scandal", "corruption", "fixing", "visa", "pulled out", "withdraw",
+    "heart", "fracture", "hamstring", "concussion",
+)
+KNOWN_CRICKET_TEAMS = (
+    "South Africa", "New Zealand", "Sri Lanka", "West Indies", "Hong Kong",
+    "Papua New Guinea", "Afghanistan", "Australia", "Bangladesh", "England",
+    "India", "Ireland", "Netherlands", "Pakistan", "Scotland", "Zimbabwe",
+    "Melbourne Stars", "Melbourne Renegades", "Perth Scorchers", "Sydney Sixers",
+    "Sydney Thunder", "Brisbane Heat", "Adelaide Strikers", "Hobart Hurricanes",
+    "Royal Challengers Bengaluru", "Royal Challengers Bangalore", "Mumbai Indians",
+    "Chennai Super Kings", "Kolkata Knight Riders", "Sunrisers Hyderabad",
+    "Rajasthan Royals", "Delhi Capitals", "Punjab Kings", "Gujarat Titans",
+    "Lucknow Super Giants", "Tamil Nadu", "Karnataka", "Maharashtra", "Saurashtra",
+    "Bengal", "Delhi", "Mumbai", "Vidarbha", "Kerala", "Baroda", "Haryana",
+    "Punjab", "Gujarat", "Uttar Pradesh", "Rajasthan", "Madhya Pradesh",
+    "RCB", "CSK", "MI", "KKR", "SRH", "RR", "DC", "PBKS", "GT", "LSG",
+)
+
+
+def _is_dead_crawler_url(url: str) -> str | None:
+    """Return matched blocked host if URL points to a dead Meta/crawler host."""
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    try:
+        host = urlsplit(raw).netloc.lower()
+    except Exception:
+        host = raw.lower()
+    for bad in DEAD_CRAWLER_HOSTS:
+        if host == bad or host.endswith("." + bad) or bad in host:
+            return bad
+    return None
+
+
+def _extract_known_teams(text: str) -> list[str]:
+    blob = f" {text or ''} "
+    found: list[tuple[int, str]] = []
+    used_spans: list[tuple[int, int]] = []
+    # Match longest team names first so "Melbourne Stars" beats shorter substrings
+    for team in sorted(KNOWN_CRICKET_TEAMS, key=len, reverse=True):
+        m = re.search(rf"(?<![A-Za-z]){re.escape(team)}(?![A-Za-z])", blob, flags=re.I)
+        if not m:
+            continue
+        span = m.span()
+        if any(not (span[1] <= s or span[0] >= e) for s, e in used_spans):
+            continue
+        used_spans.append(span)
+        found.append((span[0], team))
+    found.sort(key=lambda x: x[0])
+    return [t for _, t in found]
+
+
+def classify_post_kind(headline: str, text: str = "", subject_name: str = "") -> dict[str, Any]:
+    """Classify a story as 'match_update' or 'player_news' and extract clean entities."""
+    combined = f"{headline or ''} {text or ''}".strip()
+    lower = combined.lower()
+    head_lower = (headline or "").lower()
+
+    teams = _extract_known_teams(headline or "")
+    if len(teams) < 2:
+        # Check body text if headline only named one team
+        body_teams = _extract_known_teams(combined)
+        for t in body_teams:
+            if t not in teams:
+                teams.append(t)
+            if len(teams) >= 2:
+                break
+
+    # Generic "Team A vs/beat Team B" regex fallback when teams aren't in dictionary
+    if len(teams) < 2:
+        m_pair = re.search(
+            r"\b([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,2})\s+(?:vs\.?|versus|beat|beats|defeat|defeats|defeated|edge|stun|thrash)\s+([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,2})\b",
+            headline or "",
+        )
+        if m_pair:
+            t1 = m_pair.group(1).strip()
+            t2 = m_pair.group(2).strip()
+            noise = {"injury", "surgery", "form", "back", "record", "critics", "time", "odds", "fears", "doubts"}
+            if t1.lower() not in noise and t2.lower() not in noise:
+                teams = [t1, t2]
+
+    has_score_or_result = bool(
+        re.search(
+            r"\b(vs\.?|versus|beat|beats|won by|win by|defeat|defeated|wickets?|runs?|innings?|chase|chased|target|scoreline|all out|day\s+[1-5]|stumps|match report|post-match|clinch|clinched)\b",
+            head_lower,
+        )
+        or re.search(r"\b\d{1,3}/\d{1,2}\b", head_lower)
+    )
+    has_strong_result = bool(
+        re.search(r"\b(beat|beats|won by|win by|defeat|defeated|chase|chased|target|scoreline|all out|stumps|clinched)\b", head_lower)
+        or re.search(r"\b\d{1,3}/\d{1,2}\b", head_lower)
+    )
+    has_serious_player_topic = any(k in head_lower for k in SERIOUS_TONE_KEYWORDS) or any(
+        k in lower for k in ("ruled out", "injury", "injured", "surgery", "security", "threat", "banned", "suspended", "retirement", "retires")
+    )
+
+    if has_serious_player_topic and not has_strong_result:
+        post_kind = "player_news"
+    elif len(teams) >= 2 and has_score_or_result:
+        post_kind = "match_update"
+    elif has_strong_result:
+        post_kind = "match_update"
+    else:
+        post_kind = "player_news"
+
+    comp_ctx = infer_competition_context(headline, text)
+    league = str(comp_ctx.get("league_name") or "").strip()
+    team_or_league = league or (teams[0] if teams else "")
+
+    return {
+        "post_kind": post_kind,
+        "teams": teams[:2],
+        "team_or_league": team_or_league,
+        "league_name": league,
+        "competition_gender": comp_ctx.get("competition_gender"),
+    }
+
+
+def _build_clean_entity_query(
+    *,
+    post_info: dict[str, Any],
+    subject_name: str,
+    comp_ctx: dict[str, Any],
+) -> str:
+    """Build a clean entity-only Serper /images query — NEVER uses raw headline words."""
+    gender = comp_ctx.get("competition_gender")
+    league = str(comp_ctx.get("league_name") or "").strip()
+    excl_terms = list(comp_ctx.get("exclude_terms") or [])
+    site_excl = "-site:instagram.com -site:facebook.com"
+    excl = " ".join(excl_terms + [site_excl]).strip()
+    gender_tok = "women's" if gender == "womens" else ("men's" if gender == "mens" else "")
+    teams = post_info.get("teams") or []
+
+    if post_info.get("post_kind") == "match_update" and len(teams) >= 2:
+        parts = [f"{teams[0]} vs {teams[1]}", gender_tok, league, "cricket", excl]
+    else:
+        entity = subject_name.strip() or (teams[0] if teams else "")
+        team_or_league = " ".join(x for x in (gender_tok, league) if x).strip()
+        if not team_or_league and teams and teams[0].lower() != entity.lower():
+            team_or_league = teams[0]
+        parts = [entity, team_or_league, "cricket", excl]
+
+    return re.sub(r"\s+", " ", " ".join(p for p in parts if p)).strip()
+
+
 # ---------------------------------------------------------------------------
 # Stage 3: Mandatory Gemini Vision Verification Gate
 # ---------------------------------------------------------------------------
@@ -644,6 +1019,7 @@ def verify_candidate_with_vision(
       - Identity, cricket context, real photo, zero unrelated objects/watermarks
       - Match/action preference (`is_match_action`, `photo_style`, `action_score`)
       - Strict Men's vs Women's & League consistency (`gender_or_league_conflict`)
+      - Tone/context appropriateness (`matches_tone_and_context`) & no museum/statue/framed-jersey (`is_unrelated_or_museum`)
       - Face framing & headroom (`face_box`, `recommended_object_position`, `face_severely_cropped_or_edge`)
     """
     gender_rule = ""
@@ -670,6 +1046,7 @@ def verify_candidate_with_vision(
         '{"is_real_photo": bool, "matches_cricket_context": bool, '
         '"matches_subject_name_or_team": bool, "has_unrelated_object": bool, '
         '"has_heavy_watermark_or_text": bool, "is_match_action": bool, '
+        '"matches_tone_and_context": bool, "is_unrelated_or_museum": bool, '
         '"photo_style": "match_action|celebration|training|press_event|portrait_headshot|other", '
         '"action_score": 0.0-1.0, "apparent_gender": "mens|womens|unclear", '
         '"apparent_league": "string", "gender_or_league_conflict": bool, '
@@ -688,7 +1065,9 @@ def verify_candidate_with_vision(
         f"{gender_rule}"
         "6) face_box is normalized 0.0-1.0 [ymin, xmin, ymax, xmax] around the primary player's head/face (null if wide stadium shot). "
         "Set face_severely_cropped_or_edge=true if the player's head/face is cut off at the frame border or jammed tightly against the extreme top-right corner. "
-        "recommended_object_position should be a CSS object-position like 'center 18%' or '45% 20%' leaving generous top headroom."
+        "recommended_object_position should be a CSS object-position like 'center 18%' or '45% 20%' leaving generous top headroom. "
+        "7) Mark matches_tone_and_context=false if the photo's mood/context clashes with the headline (e.g., dancing, partying, trophy celebration, or joking photo on an injury, surgery, security, ban, controversy, retirement, or serious news headline). "
+        "8) Mark is_unrelated_or_museum=true for framed jerseys, statues, wax figures, museum displays, plaques, studio promos, or memorabilia."
     )
     try:
         verdict = call_llm_json(
@@ -720,6 +1099,8 @@ def verify_candidate_with_vision(
     unrelated = bool(verdict.get("has_unrelated_object", True))
     watermarked = bool(verdict.get("has_heavy_watermark_or_text", True))
     is_match_action = bool(verdict.get("is_match_action", False))
+    tone_ok = bool(verdict.get("matches_tone_and_context", True))
+    is_museum = bool(verdict.get("is_unrelated_or_museum", False))
     photo_style = str(verdict.get("photo_style") or ("match_action" if is_match_action else "other")).strip()
     apparent_gender = str(verdict.get("apparent_gender") or "unclear").strip().lower()
     apparent_league = str(verdict.get("apparent_league") or "").strip()
@@ -752,6 +1133,10 @@ def verify_candidate_with_vision(
         reasons.append("has_unrelated_object")
     if watermarked:
         reasons.append("heavy_watermark_or_text")
+    if not tone_ok:
+        reasons.append("tone_or_context_mismatch")
+    if is_museum:
+        reasons.append("unrelated_or_museum")
     if conf < VISION_MIN_CONFIDENCE:
         reasons.append(f"low_confidence({conf:.2f}<{VISION_MIN_CONFIDENCE:.2f})")
 
@@ -775,7 +1160,7 @@ def verify_candidate_with_vision(
         print(
             f"[verify_photo] ACCEPT ({source_label}) conf={conf:.2f} action={is_match_action} "
             f"style={photo_style} action_score={action_score:.2f} gender={apparent_gender} "
-            f"pos='{object_position}' | pictured='{desc}' | url={source_url}"
+            f"tone_ok={tone_ok} museum={is_museum} pos='{object_position}' | pictured='{desc}' | url={source_url}"
         )
     else:
         print(
@@ -786,6 +1171,8 @@ def verify_candidate_with_vision(
         **verdict,
         "confidence": conf,
         "is_match_action": is_match_action,
+        "matches_tone_and_context": tone_ok,
+        "is_unrelated_or_museum": is_museum,
         "photo_style": photo_style,
         "action_score": round(action_score, 2),
         "apparent_gender": apparent_gender,
@@ -813,12 +1200,19 @@ def _download_bytes_and_dims(
             print(f"[fetch_photo] Skip too small ({len(resp.content)} bytes): {url}")
             return None
         ctype = resp.headers.get("Content-Type", "image/jpeg").split(";", 1)[0].strip().lower()
-        if "svg" in ctype or url.lower().endswith(".svg"):
+        lower_url = url.lower().split("?", 1)[0]
+        if "svg" in ctype or lower_url.endswith(".svg"):
             print(f"[fetch_photo] Skip SVG: {url}")
+            return None
+        if "avif" in ctype or lower_url.endswith(".avif"):
+            print(f"[fetch_photo] Skip AVIF (unsupported by Pillow pipeline): {url}")
+            return None
+        if "mpo" in ctype or lower_url.endswith(".mpo"):
+            print(f"[fetch_photo] Skip MPO format: {url}")
             return None
         with Image.open(BytesIO(resp.content)) as img:
             fmt = (img.format or "JPEG").upper()
-            if fmt not in {"JPEG", "JPG", "PNG", "WEBP"}:
+            if fmt in {"AVIF", "MPO"} or fmt not in {"JPEG", "JPG", "PNG", "WEBP"}:
                 print(f"[fetch_photo] Skip unsupported format '{fmt}': {url}")
                 return None
             w, h = img.size
@@ -828,7 +1222,7 @@ def _download_bytes_and_dims(
             mime = "image/png" if fmt == "PNG" else ("image/webp" if fmt == "WEBP" else "image/jpeg")
         return resp.content, mime, w, h
     except Exception as exc:
-        print(f"[fetch_photo] Download error ({type(exc).__name__}: {exc}): {url}", file=sys.stderr)
+        print(f"[fetch_photo] Skip download/decode error ({type(exc).__name__}: {redact_secrets(exc, max_len=120)}): {url}", file=sys.stderr)
         return None
 
 
@@ -1329,8 +1723,68 @@ def save_verified_photo_to_cache(
 
 
 # ---------------------------------------------------------------------------
-# Priority 2: Serper.dev /images (same-day tbs="qdr:d" with broader fallback)
+# Strict Fresh-Only Serper Pipeline (match_update vs player_news)
 # ---------------------------------------------------------------------------
+
+def fetch_match_article_og_from_serper(
+    teams: list[str],
+    *,
+    used_photos: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Run Serper /search (tbs='qdr:d') across trusted cricket news sites for match_update
+    and extract clean og:image URLs from the top 3 matching articles.
+    """
+    api_key = (os.getenv("SERPER_API_KEY") or "").strip()
+    if not api_key or len(teams) < 2:
+        return []
+
+    t_a, t_b = teams[0].strip(), teams[1].strip()
+    q = f'("{t_a} vs {t_b}" OR "{t_b} vs {t_a}") {TRUSTED_MATCH_DOMAINS_QUERY}'
+    headers = {"X-API-KEY": api_key, "Content-Type": "application/json"}
+    try:
+        resp = requests.post(
+            "https://google.serper.dev/search",
+            headers=headers,
+            json={"q": q, "tbs": "qdr:d", "num": 5},
+            timeout=15,
+        )
+        if not resp.ok:
+            print(
+                f"[match_serper_search] HTTP {resp.status_code}: {redact_secrets(resp.text, max_len=180)}",
+                file=sys.stderr,
+            )
+            return []
+        data = resp.json() if resp.content else {}
+        organic = data.get("organic") if isinstance(data, dict) else []
+        if not isinstance(organic, list):
+            return []
+    except Exception as exc:
+        print(
+            f"[match_serper_search] error ({type(exc).__name__}: {redact_secrets(exc, max_len=180)})",
+            file=sys.stderr,
+        )
+        return []
+
+    used = used_photos or set()
+    candidates: list[dict[str, Any]] = []
+    seen_img: set[str] = set()
+    for hit in organic[:3]:
+        link = str((hit or {}).get("link") or "").strip()
+        if not link.startswith(("http://", "https://")):
+            continue
+        print(f"[match_serper_search] Checking article og:image: {link}")
+        for og in fetch_article_og_candidates(link):
+            url = og.get("url", "")
+            if _is_dead_crawler_url(url):
+                continue
+            norm = normalize_photo_url(url)
+            if not url or norm in seen_img or norm in used:
+                continue
+            seen_img.add(norm)
+            candidates.append({**og, "source": "serper_article_og"})
+    print(f"[match_serper_search] Query='{q}' -> {len(candidates)} og:image candidate(s) from top 3 articles")
+    return candidates
+
 
 def collect_serper_candidates(
     subject_name: str,
@@ -1339,47 +1793,36 @@ def collect_serper_candidates(
     image_query: str = "",
     used_photos: set[str] | None = None,
     comp_ctx: dict[str, Any] | None = None,
+    post_info: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Query Serper.dev /images for fresh same-day cricket action photos.
+    """Query Serper.dev /images strictly using clean entity-only queries and fresh tbs windows.
 
-    1. First attempts POST https://google.serper.dev/images with tbs="qdr:d".
-    2. Falls back to a broader query WITHOUT tbs ONLY if qdr:d returns 0 clean results.
-    Appends men's/women's + exact league + negative exclusions (e.g., -WBBL -women).
-    Never logs SERPER_API_KEY and always wraps HTTP errors with redact_secrets().
+    - match_update : tbs='qdr:d' ONLY (NO undated fallback).
+    - player_news  : tbs='qdr:w' (retry once with 'qdr:m' ONLY if 0 clean results).
+    - Immediately drops dead crawler URLs (lookaside.instagram.com, lookaside.fbsbx.com,
+      fbsbx.com, cdninstagram.com) BEFORE counting or downloading.
+    - Never logs SERPER_API_KEY and scrubs all errors via redact_secrets().
     """
     api_key = (os.getenv("SERPER_API_KEY") or "").strip()
     if not api_key:
         print("[priority2_serper] SERPER_API_KEY not set; skipping Serper.dev image search.")
         return []
 
-    clean_subj = subject_name.strip()
     ctx_info = comp_ctx or infer_competition_context(headline, image_query)
-    gender = ctx_info.get("competition_gender")
-    league = str(ctx_info.get("league_name") or "").strip()
-    excl = " ".join(ctx_info.get("exclude_terms") or [])
-    gender_tok = "women's" if gender == "womens" else ("men's" if gender == "mens" else "")
-    qualifier = " ".join(x for x in (gender_tok, league) if x).strip()
-    suffix_excl = f" {excl}" if excl else ""
-
-    ctx = _extract_context_hint(headline, clean_subj)
-    if clean_subj and ctx:
-        q_primary = f"{clean_subj} {ctx} {qualifier} cricket action{suffix_excl}"
-    elif clean_subj:
-        q_primary = f"{clean_subj} {qualifier} cricket action{suffix_excl}"
-    else:
-        q_primary = f"{image_query or headline} {qualifier} cricket action{suffix_excl}"
-    q_primary = re.sub(r"\s+", " ", q_primary).strip()
-
-    q_broader = re.sub(
-        r"\s+",
-        " ",
-        (f"{clean_subj} {qualifier} cricket match photo{suffix_excl}" if clean_subj else q_primary),
-    ).strip()
-    last_name = clean_subj.split()[-1].lower() if clean_subj else ""
+    p_info = post_info or classify_post_kind(headline, image_query, subject_name)
+    post_kind = p_info.get("post_kind", "player_news")
+    clean_query = _build_clean_entity_query(
+        post_info=p_info,
+        subject_name=subject_name,
+        comp_ctx=ctx_info,
+    )
+    clean_subj = subject_name.strip()
+    last_name = clean_subj.split()[-1].lower() if (post_kind == "player_news" and clean_subj) else ""
     used = used_photos or set()
     headers = {"X-API-KEY": api_key, "Content-Type": "application/json"}
 
-    def _run_query(payload: dict[str, Any], label: str) -> list[dict[str, Any]]:
+    def _run_query(tbs_value: str) -> list[dict[str, Any]]:
+        payload = {"q": clean_query, "tbs": tbs_value, "num": 10}
         try:
             resp = requests.post(
                 "https://google.serper.dev/images",
@@ -1389,7 +1832,7 @@ def collect_serper_candidates(
             )
             if not resp.ok:
                 print(
-                    f"[priority2_serper] {label} HTTP {resp.status_code}: "
+                    f"[priority2_serper] {tbs_value} HTTP {resp.status_code}: "
                     f"{redact_secrets(resp.text, max_len=180)}",
                     file=sys.stderr,
                 )
@@ -1400,7 +1843,7 @@ def collect_serper_candidates(
                 return []
         except Exception as exc:
             print(
-                f"[priority2_serper] {label} error ({type(exc).__name__}: "
+                f"[priority2_serper] {tbs_value} error ({type(exc).__name__}: "
                 f"{redact_secrets(exc, max_len=180)})",
                 file=sys.stderr,
             )
@@ -1421,11 +1864,17 @@ def collect_serper_candidates(
             except Exception:
                 w, h = 0, 0
 
+            if not img_url:
+                continue
+            dead_host = _is_dead_crawler_url(img_url)
+            if dead_host:
+                print(f"[priority2_serper] Pre-filter reject (dead crawler host '{dead_host}'): {img_url}")
+                continue
             norm_u = normalize_photo_url(img_url)
-            if not img_url or norm_u in seen:
+            if norm_u in seen:
                 continue
             if norm_u in used:
-                print(f"[fetch_photo] Skip already-used photo (serper:{label}): {img_url}")
+                print(f"[fetch_photo] Skip already-used photo (serper:{tbs_value}): {img_url}")
                 continue
             if _is_junk_ddgs_candidate(title, img_url, page_url):
                 print(f"[priority2_serper] Pre-filter reject (junk/stock): src={src_domain} title='{title[:55]}'")
@@ -1451,23 +1900,25 @@ def collect_serper_candidates(
                 "serper_source": src_domain,
                 "headers": STANDARD_HEADERS,
                 "is_action_priority": True,
-                "serper_bucket": label,
+                "serper_bucket": tbs_value,
             })
 
-        print(f"[priority2_serper] {label} query='{payload.get('q')}' -> {len(kept)} clean candidate(s) (from {len(raw_images)} raw)")
+        print(f"[priority2_serper] ({post_kind}) {tbs_value} query='{clean_query}' -> {len(kept)} clean candidate(s) (from {len(raw_images)} raw)")
         return kept
 
-    # Step 2a: same-day (tbs="qdr:d")
-    results = _run_query({"q": q_primary, "tbs": "qdr:d", "num": 10}, "qdr:d")
-    # Step 2b: broader fallback WITHOUT tbs ONLY if qdr:d returned 0 clean results
+    if post_kind == "match_update":
+        return _run_query("qdr:d")
+
+    # player_news: qdr:w first, retry ONCE with qdr:m if 0 clean results
+    results = _run_query("qdr:w")
     if not results:
-        print("[priority2_serper] qdr:d returned 0 clean results; retrying broader query without tbs...")
-        results = _run_query({"q": q_broader, "num": 10}, "broader")
+        print("[priority2_serper] qdr:w returned 0 clean results; retrying once with qdr:m...")
+        results = _run_query("qdr:m")
     return results
 
 
 # ---------------------------------------------------------------------------
-# End-to-End Verified Photo Selector (P1 og:image/RSS -> P2 Serper -> P3 Fallback)
+# End-to-End Strict Fresh Photo Selector (Zero old/random/gradient fallback)
 # ---------------------------------------------------------------------------
 
 def select_verified_background(
@@ -1481,22 +1932,29 @@ def select_verified_background(
     rss_image: str | None = None,
     story_text: str = "",
 ) -> dict[str, Any]:
-    """Select a NEVER-REUSED, Gemini-verified background photo.
+    """Select a FRESH, NEVER-REUSED, Gemini-verified background photo.
 
-    Strict priority order:
-      Priority 1 — Source article og:image (or RSS <media:content> / <enclosure>)
-      Priority 2 — Serper.dev /images (tbs="qdr:d", then broader query without tbs)
-      Priority 3 — Cached match/action -> DDGS -> Wikimedia Commons -> Wikipedia lead
-                   portrait (or unused cached portrait)
-
-    Enforces strict men's vs women's & league matching and safe face framing.
-    Every candidate URL already in output/used_photos.json is filtered out BEFORE
-    downloading or Gemini Vision verification.
+    Strict pipeline by post_kind (NO fallback to undated ddgs, wikimedia_commons,
+    wikipedia_lead, old photo_cache, or blank gradient):
+      - match_update:
+          1. Clean source article og:image / rss_image
+          2. Serper /search (qdr:d) across trusted cricket sites -> top 3 og:image
+          3. Serper /images (qdr:d) with clean Team A vs Team B query
+          -> Otherwise return skip_reason="no_fresh_photo"
+      - player_news:
+          1. Clean source article og:image / rss_image
+          2. Serper /images (qdr:w, retry once qdr:m) with clean entity-only query
+          -> Otherwise return skip_reason="no_fresh_photo"
     """
     comp_ctx = infer_competition_context(headline, f"{image_query} {story_text}")
+    post_info = classify_post_kind(headline, story_text, subject_name)
+    post_kind = post_info["post_kind"]
     comp_gender = comp_ctx.get("competition_gender")
     comp_league = str(comp_ctx.get("league_name") or "")
-    print(f"[make_post] Competition filter: gender={comp_gender or 'any'} | league={comp_league or 'any'} | exclude={comp_ctx.get('exclude_terms') or []}")
+    print(
+        f"[make_post] post_kind={post_kind} | teams={post_info.get('teams')} | "
+        f"gender={comp_gender or 'any'} | league={comp_league or 'any'} | exclude={comp_ctx.get('exclude_terms') or []}"
+    )
 
     used_photos = set(load_used_photos())
     if used_photos:
@@ -1505,22 +1963,27 @@ def select_verified_background(
     def _filter_unused(cands: list[dict[str, Any]], label: str) -> list[dict[str, Any]]:
         kept: list[dict[str, Any]] = []
         for c in cands:
-            norm = normalize_photo_url(c.get("url", ""))
-            if norm and norm in used_photos:
-                print(f"[fetch_photo] Skip already-used photo ({label}): {c.get('url')}")
+            u = str(c.get("url") or "")
+            dead = _is_dead_crawler_url(u)
+            if dead:
+                print(f"[fetch_photo] Skip dead crawler host '{dead}' ({label}): {u}")
                 continue
-            opp_hit = _has_opposite_league_keyword(str(c.get("title") or ""), str(c.get("url") or ""), "", comp_ctx)
+            norm = normalize_photo_url(u)
+            if norm and norm in used_photos:
+                print(f"[fetch_photo] Skip already-used photo ({label}): {u}")
+                continue
+            opp_hit = _has_opposite_league_keyword(str(c.get("title") or ""), u, "", comp_ctx)
             if opp_hit:
-                print(f"[fetch_photo] Skip opposite league/gender '{opp_hit}' ({label}): {c.get('url')}")
+                print(f"[fetch_photo] Skip opposite league/gender '{opp_hit}' ({label}): {u}")
                 continue
             kept.append(c)
         return kept
 
-    best_portrait_fallback: dict[str, Any] | None = None
-    best_portrait_bytes: tuple[bytes, str] | None = None
+    best_clean_non_action: dict[str, Any] | None = None
+    best_clean_non_action_bytes: tuple[bytes, str] | None = None
 
     def _try_candidates(candidates: list[dict[str, Any]], max_tries: int) -> dict[str, Any] | None:
-        nonlocal best_portrait_fallback, best_portrait_bytes
+        nonlocal best_clean_non_action, best_clean_non_action_bytes
         tries = 0
         for cand in candidates:
             if tries >= max_tries:
@@ -1535,9 +1998,7 @@ def select_verified_background(
                 continue
             img_bytes, mime, w, h = dl
             tries += 1
-            if cand["source"] == "ddgs":
-                src_label = f"ddgs:{cand.get('ddgs_source', '')}"
-            elif cand["source"] == "serper":
+            if cand["source"] == "serper":
                 src_label = f"serper:{cand.get('serper_bucket', '')}:{cand.get('serper_source', '')}"
             else:
                 src_label = cand["source"]
@@ -1545,7 +2006,7 @@ def select_verified_background(
             ok, verdict = verify_candidate_with_vision(
                 image_bytes=img_bytes,
                 mime_type=mime,
-                subject_name=subject_name,
+                subject_name=subject_name or (post_info["teams"][0] if post_info["teams"] else ""),
                 headline=headline,
                 source_label=src_label,
                 source_url=cand["url"],
@@ -1569,19 +2030,19 @@ def select_verified_background(
                 "face_box": verdict.get("face_box"),
                 "apparent_gender": str(verdict.get("apparent_gender") or "unclear"),
                 "apparent_league": str(verdict.get("apparent_league") or ""),
+                "post_kind": post_kind,
+                "skip_reason": None,
             }
-            save_verified_photo_to_cache(subject_name, img_bytes, mime, meta)
-
             if meta["is_match_action"]:
                 temp_bg_path.write_bytes(img_bytes)
                 return {**meta, "path": temp_bg_path}
 
-            if best_portrait_fallback is None or meta["action_score"] > best_portrait_fallback.get("action_score", 0.0):
-                best_portrait_fallback = meta
-                best_portrait_bytes = (img_bytes, mime)
+            if best_clean_non_action is None or meta["action_score"] > best_clean_non_action.get("action_score", 0.0):
+                best_clean_non_action = meta
+                best_clean_non_action_bytes = (img_bytes, mime)
         return None
 
-    # ---- PRIORITY 1: Source article og:image / RSS <media:content> or <enclosure> ----
+    # ---- Step 1: Clean source article og:image / rss_image ----
     p1_candidates: list[dict[str, Any]] = []
     if rss_image and rss_image.strip().startswith(("http://", "https://")):
         raw_rss_img = rss_image.strip()
@@ -1602,107 +2063,45 @@ def select_verified_background(
         if hit:
             return hit
 
-    # ---- PRIORITY 2: Serper.dev /images (tbs="qdr:d", then broader without tbs) ----
-    p2_candidates = collect_serper_candidates(
+    # ---- Step 2 (match_update only): Serper /search qdr:d across trusted cricket sites -> og:image ----
+    if post_kind == "match_update" and post_info.get("teams") and len(post_info["teams"]) >= 2:
+        trusted_og = _filter_unused(
+            fetch_match_article_og_from_serper(post_info["teams"], used_photos=used_photos),
+            "serper_article_og",
+        )
+        if trusted_og:
+            hit = _try_candidates(trusted_og, max_tries=3)
+            if hit:
+                return hit
+
+    # ---- Step 3: Fresh Serper /images (qdr:d for match_update; qdr:w -> qdr:m for player_news) ----
+    serper_cands = collect_serper_candidates(
         subject_name,
         headline=headline,
         image_query=image_query,
         used_photos=used_photos,
         comp_ctx=comp_ctx,
+        post_info=post_info,
     )
-    if p2_candidates:
-        hit = _try_candidates(p2_candidates, max_tries=MAX_ACTION_VISION_TRIES)
+    if serper_cands:
+        hit = _try_candidates(serper_cands, max_tries=MAX_ACTION_VISION_TRIES)
         if hit:
             return hit
 
-    # ---- PRIORITY 3: Existing cached action -> DDGS -> Wikimedia Commons -> Wikipedia lead ----
-    if not skip_cache:
-        cached_action = load_cached_verified_photo(subject_name, used_photos, action_only=True)
-        if cached_action:
-            cached_gender = str(cached_action.get("apparent_gender") or "").lower()
-            if comp_gender and cached_gender in {"mens", "womens"} and cached_gender != comp_gender:
-                print(f"[priority3_cache] Skip cached photo due to gender conflict ({cached_gender} != {comp_gender})")
-            else:
-                print(
-                    f"[priority3_cache] Using unused verified cached ACTION photo for '{subject_name}': "
-                    f"{cached_action['file']} (url={cached_action.get('source_url')})"
-                )
-                return cached_action
-
-    p3_candidates: list[dict[str, Any]] = []
-    p3_candidates.extend(_filter_unused(collect_ddgs_candidates(subject_name, image_query, headline=headline, comp_ctx=comp_ctx), "ddgs"))
-    p3_candidates.extend(_filter_unused(collect_wikimedia_commons_candidates(subject_name), "commons"))
-    if p3_candidates:
-        hit = _try_candidates(p3_candidates, max_tries=MAX_ACTION_VISION_TRIES)
-        if hit:
-            return hit
-
-    # If a clean non-action photo passed across P1/P2/P3, prefer it over Wikipedia lead
-    if best_portrait_fallback is not None and best_portrait_bytes is not None:
+    # Allow a verified fresh non-action photo ONLY from the fresh sources above (P1/trusted_og/fresh Serper)
+    if best_clean_non_action is not None and best_clean_non_action_bytes is not None:
         print(
-            f"[make_post] No match/action photo passed Vision; using best verified non-action photo "
-            f"({best_portrait_fallback['photo_source']}, style={best_portrait_fallback['photo_style']})"
+            f"[make_post] Using verified fresh non-action photo "
+            f"({best_clean_non_action['photo_source']}, style={best_clean_non_action['photo_style']})"
         )
-        temp_bg_path.write_bytes(best_portrait_bytes[0])
-        return {**best_portrait_fallback, "path": temp_bg_path}
+        temp_bg_path.write_bytes(best_clean_non_action_bytes[0])
+        return {**best_clean_non_action, "path": temp_bg_path}
 
-    # LAST RESORT: Wikipedia lead portrait (never reused if already in used_photos.json)
-    wiki_lead = _filter_unused(collect_wikipedia_lead_candidates(subject_name), "wikipedia_lead")
-    for cand in wiki_lead:
-        dl = _download_bytes_and_dims(
-            cand["url"],
-            headers=WIKI_HEADERS,
-            min_width=cand["min_width"],
-            timeout=15,
-        )
-        if not dl:
-            continue
-        img_bytes, mime, w, h = dl
-        ok, verdict = verify_candidate_with_vision(
-            image_bytes=img_bytes,
-            mime_type=mime,
-            subject_name=subject_name,
-            headline=headline,
-            source_label="wikipedia_lead",
-            source_url=cand["url"],
-            competition_gender=comp_gender,
-            league_name=comp_league,
-        )
-        if ok:
-            temp_bg_path.write_bytes(img_bytes)
-            meta = {
-                "photo_source": "wikipedia_lead",
-                "orig_source": "wikipedia_lead",
-                "source_url": cand["url"],
-                "dimensions": f"{w}x{h}",
-                "what_is_pictured": verdict.get("what_is_pictured", ""),
-                "confidence": verdict.get("confidence", 0.0),
-                "is_match_action": bool(verdict.get("is_match_action", False)),
-                "photo_style": str(verdict.get("photo_style", "portrait_headshot")),
-                "action_score": float(verdict.get("action_score", 0.0)),
-                "object_position": str(verdict.get("object_position") or "center 20%"),
-                "face_box": verdict.get("face_box"),
-                "apparent_gender": str(verdict.get("apparent_gender") or "unclear"),
-                "apparent_league": str(verdict.get("apparent_league") or ""),
-            }
-            save_verified_photo_to_cache(subject_name, img_bytes, mime, meta)
-            return {**meta, "path": temp_bg_path}
-
-    if not skip_cache:
-        cached_any = load_cached_verified_photo(subject_name, used_photos, action_only=False)
-        if cached_any:
-            cached_gender = str(cached_any.get("apparent_gender") or "").lower()
-            if not (comp_gender and cached_gender in {"mens", "womens"} and cached_gender != comp_gender):
-                print(
-                    f"[make_post] Falling back to unused cached portrait for '{subject_name}': "
-                    f"{cached_any['file']} (url={cached_any.get('source_url')})"
-                )
-                return cached_any
-
-    print("[make_post] WARN: No unused candidate passed Gemini Vision verification; falling back to gradient.")
+    # STRICT NO-FALLBACK: Never fall back to undated ddgs, wikimedia_commons, wikipedia_lead, or gradient!
+    print(f"[make_post] No fresh verified photo found for {post_kind}; skipping (no undated/wiki/gradient fallback).")
     return {
         "path": None,
-        "photo_source": "gradient",
+        "photo_source": "none",
         "source_url": "",
         "dimensions": "0x0",
         "what_is_pictured": "none_verified",
@@ -1712,6 +2111,8 @@ def select_verified_background(
         "action_score": 0.0,
         "object_position": "center 20%",
         "face_box": None,
+        "post_kind": post_kind,
+        "skip_reason": "no_fresh_photo",
     }
 
 
@@ -1803,7 +2204,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Create a branded 1080x1350 cricket Instagram post with verified photos.")
     parser.add_argument("--clusters", type=Path, default=DEFAULT_CLUSTERS, help="Path to news_clusters.json.")
     parser.add_argument("--text", type=str, default=None, help="Manual story text override.")
-    parser.add_argument("--source", type=str, default=None, help="Source credit name.")
+    parser.add_argument("--source", type=str, default=None, help="Source credit name or handle.")
+    parser.add_argument("--source-type", choices=["auto", "ig", "web", "rss", "x"], default="auto", help="Source type for canonical credit formatting.")
     parser.add_argument("--source-image", type=str, default=None, help="Source IG image URL/path for Vision OCR ONLY.")
     parser.add_argument("--article-url", type=str, default=None, help="Optional source article URL to extract a clean og:image match photo.")
     parser.add_argument("--rss-image", type=str, default=None, help="Optional RSS <media:content> / <enclosure> image URL.")
@@ -1814,7 +2216,9 @@ def main() -> int:
     parser.add_argument("--caption-out", type=Path, default=DEFAULT_CAPTION, help="Output caption txt path.")
     args = parser.parse_args()
 
-    story_text, source_name = load_story_input(args.clusters, args.text, args.source)
+    story_text, raw_source_name = load_story_input(args.clusters, args.text, args.source)
+    source_name = format_source_credit(args.source_type, raw_source_name)
+    print(f"[make_post] Formatted source credit ({args.source_type}): {source_name}")
     img_bytes, img_mime = load_source_image_for_vision(args.source_image)
 
     if args.subject and args.headline:
@@ -1855,7 +2259,25 @@ def main() -> int:
             rss_image=args.rss_image,
             story_text=story_text,
         )
+        skip_reason = selected.get("skip_reason")
         photo_source = selected["photo_source"]
+        if skip_reason == "no_fresh_photo" or not selected.get("path"):
+            print(f"[make_post] PHOTO_SOURCE={photo_source}")
+            print(f"[make_post] SKIP_REASON=no_fresh_photo")
+            meta_payload = {
+                "subject_name": subject_name,
+                "headline": headline,
+                "post_kind": selected.get("post_kind", ""),
+                "photo_source": "none",
+                "skip_reason": "no_fresh_photo",
+                "source_url": "",
+            }
+            print(f"[make_post] POST_META_JSON={json.dumps(meta_payload, ensure_ascii=False)}")
+            sidecar_path = args.output.with_suffix(".meta.json")
+            sidecar_path.parent.mkdir(parents=True, exist_ok=True)
+            sidecar_path.write_text(json.dumps(meta_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            return 0
+
         what_pictured = str(selected.get("what_is_pictured") or "").strip()
         raw_alt = str(copy.get("alt_text") or "").strip()
         if what_pictured and what_pictured != "none_verified":

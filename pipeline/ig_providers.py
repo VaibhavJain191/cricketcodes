@@ -489,10 +489,10 @@ def fetch_apify_laptime(
     if lane == "reels":
         actor_input: dict[str, Any] = {
             "username": handles,
-            "resultsLimit": 4,
+            "resultsLimit": 6,
             "skipPinnedPosts": True,
             "postTypes": ["video"],
-            "onlyPostsNewerThan": "2 hours",
+            "onlyPostsNewerThan": "4 hours",
             "onlyNew": False if only_new is None else bool(only_new),
         }
     else:

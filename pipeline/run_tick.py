@@ -12,7 +12,7 @@ Schedule rules evaluated against current IST (UTC+05:30) and output/last_tick_me
       * watch_ig_pages.py --once --group official --max-age-hours 4
       ONLY if >= 115 min elapsed since last_official_utc.
   - 08:00–23:59 IST:
-      * watch_ig_pages.py --once --group reels --reel-window-mins 90 --reel-min-age-mins 15 --rank-by velocity
+      * watch_ig_pages.py --once --group reels --reel-window-mins 180 --reel-min-age-mins 15 --rank-by velocity --max-reels 1
       ONLY if >= 55 min elapsed since last_reels_utc.
   - 09:00–22:59 IST:
       * watch_trending.py --once --max-age-hours 6 --max-items 1
@@ -164,9 +164,10 @@ def _build_lane_cmd(
             sys.executable, "-u", "pipeline/watch_ig_pages.py",
             "--once",
             "--group", "reels",
-            "--reel-window-mins", "90",
+            "--reel-window-mins", "180",
             "--reel-min-age-mins", "15",
             "--rank-by", "velocity",
+            "--max-reels", "1",
         ]
     elif name == "trending":
         cmd = [

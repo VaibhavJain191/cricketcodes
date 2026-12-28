@@ -49,6 +49,7 @@ try:
     from pipeline.dedup import (
         append_publish_log,
         check_duplicate_and_promo,
+        evaluate_reel_with_vision,
         is_cricket_reel,
         load_used_ig_posts,
         pipeline_lock,
@@ -63,11 +64,14 @@ try:
     )
     from pipeline.publish_ig import get_quota_status
     from pipeline.security import redact_secrets
-    from pipeline.make_post import check_subject_story_cooldown, record_used_photo
+    from pipeline.make_post import check_subject_story_cooldown, format_source_credit, record_used_photo
+    from pipeline.importance_gate import check_daily_publish_caps, score_post_importance
+    from pipeline.notify_telegram import DEFAULT_PROFILE_URL, send_telegram_teaser
 except ImportError:
     from dedup import (
         append_publish_log,
         check_duplicate_and_promo,
+        evaluate_reel_with_vision,
         is_cricket_reel,
         load_used_ig_posts,
         pipeline_lock,
@@ -82,11 +86,15 @@ except ImportError:
     )
     from publish_ig import get_quota_status
     from security import redact_secrets
-    from make_post import check_subject_story_cooldown, record_used_photo
+    from make_post import check_subject_story_cooldown, format_source_credit, record_used_photo
+    from importance_gate import check_daily_publish_caps, score_post_importance
+    from notify_telegram import DEFAULT_PROFILE_URL, send_telegram_teaser
 
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
 MEDIA_ID_RE = re.compile(r"PUBLISHED media_id=([A-Za-z0-9_-]+)")
+PERMALINK_RE = re.compile(r"PERMALINK=(https?://\S+)")
 PHOTO_SOURCE_RE = re.compile(r"PHOTO_SOURCE=([a-z0-9_-]+)")
+SKIP_REASON_RE = re.compile(r"SKIP_REASON=([a-z0-9_-]+)")
 POST_META_RE = re.compile(r"POST_META_JSON=(\{.*\})")
 
 BREAKING_NEWS_RESERVE_THRESHOLD = 80  # Reserve final 20 slots (80..100) for news posts
@@ -182,7 +190,9 @@ def invoke_publish_ig(
     if dry_run:
         return "dry_run", None
     m = MEDIA_ID_RE.search(output)
-    return "published", (m.group(1) if m else None)
+    m_pl = PERMALINK_RE.search(output)
+    permalink = m_pl.group(1) if m_pl else DEFAULT_PROFILE_URL
+    return f"published|{permalink}", (m.group(1) if m else None)
 
 
 def compute_velocity(item: dict[str, Any], age_mins: float) -> float:
@@ -298,7 +308,7 @@ def run_posts_group(
     for idx, it in enumerate(eligible):
         sc = it["shortcode"]
         owner = it["ownerUsername"] or "instagram"
-        credit = f"@{owner}"
+        credit = format_source_credit("ig", owner)
         ig_url = it["url"] or f"https://www.instagram.com/p/{sc}/"
         pub_ist = format_ist(it["_dt"])
 
@@ -329,10 +339,31 @@ def run_posts_group(
             save_used_ig_post(sc, {"type": "post", "owner": credit, "publish_status": "skipped_duplicate", "url": ig_url})
             continue
 
+        # Importance gate (0-10) BEFORE rendering
+        imp = score_post_importance(
+            headline=it["caption"][:140].replace("\n", " "),
+            summary=it["caption"][:400],
+            source=credit,
+            text=it["caption"],
+        )
+        imp_score = int(imp["score"])
+        if not imp["pass"]:
+            print(f"[watch_ig] SKIP LOW IMPORTANCE (score={imp_score}): {sc} — {imp['reason']}")
+            save_used_ig_post(sc, {"type": "post", "owner": credit, "publish_status": "skipped_low_importance", "importance_score": imp_score, "url": ig_url, "reason": imp["reason"]})
+            append_publish_log({"shortcode": sc, "type": "post", "media_kind": "post", "importance_score": imp_score, "group": group, "provider": winner, "media_id": None, "status": "skipped_low_importance", "owner": credit, "url": ig_url})
+            continue
+
         if publish:
+            cap = check_daily_publish_caps("post", importance_score=imp_score)
+            if not cap["allowed"]:
+                if cap["action"] == "defer":
+                    print(f"[watch_ig] DEFER (spacing): {sc} — {cap['reason']} (leaving unseen for later tick)")
+                    continue
+                print(f"[watch_ig] CAP REACHED: {cap['reason']} — stopping cleanly.")
+                break
             try:
                 usage, total = get_quota_status()
-                print(f"[watch_ig] Dynamic IG quota: {usage}/{total}")
+                print(f"[watch_ig] Dynamic IG quota: {usage}/{total} | caps={cap['counts']}")
                 if usage >= total:
                     print("[watch_ig] Quota exhausted; stopping cleanly.")
                     break
@@ -346,6 +377,7 @@ def run_posts_group(
             sys.executable, "-u", "pipeline/make_post.py",
             "--text", it["caption"] or f"Update from {credit}",
             "--source", credit,
+            "--source-type", "ig",
             "--output", str(out_png),
             "--caption-out", str(out_txt),
         ]
@@ -360,8 +392,25 @@ def run_posts_group(
 
         m_src = PHOTO_SOURCE_RE.search(output)
         photo_source = m_src.group(1) if m_src else "unknown"
+        m_skip = SKIP_REASON_RE.search(output)
+        skip_reason = m_skip.group(1) if m_skip else ""
         m_meta = POST_META_RE.search(output)
         meta = json.loads(m_meta.group(1)) if m_meta else {}
+
+        if skip_reason == "no_fresh_photo" or photo_source == "none":
+            pub_status = "skipped_no_fresh_photo"
+            print(f"[watch_ig] SKIP (no fresh photo): {sc} ({credit}) -> marking seen.")
+            save_used_ig_post(sc, {
+                "type": "post", "group": group, "provider": winner, "owner": credit,
+                "published_at": it["_dt"].isoformat(), "published_ist": pub_ist, "url": ig_url,
+                "photo_source": "none", "publish_status": pub_status, "ig_media_id": None,
+            })
+            append_publish_log({
+                "shortcode": sc, "type": "post", "media_kind": "post", "importance_score": imp_score,
+                "group": group, "provider": winner, "media_id": None, "status": pub_status,
+                "owner": credit, "url": ig_url,
+            })
+            continue
 
         # Post-LLM player/story cooldown using Gemini's exact extracted subject_name & headline
         post_cd = check_subject_story_cooldown(
@@ -389,23 +438,42 @@ def run_posts_group(
             pub_status = "skipped_duplicate"
             print(f"[watch_ig] SKIP DUPLICATE of {dedup_res['duplicate_of']}: {sc} — {dedup_res['reason']}")
         elif publish:
+            permalink = DEFAULT_PROFILE_URL
+            tg_status = "telegram_skipped"
             if photo_source == "gradient":
                 pub_status = "skipped_gradient_fallback"
                 print(f"[watch_ig] QUALITY GATE: Skipping publish for {sc} (blank gradient fallback).")
             else:
                 try:
-                    pub_status, media_id = invoke_publish_ig(
+                    raw_status, media_id = invoke_publish_ig(
                         out_png,
                         out_txt,
                         meta_path=out_png.with_suffix(".meta.json"),
                         dry_run=False,
                     )
+                    if "|" in raw_status:
+                        pub_status, permalink = raw_status.split("|", 1)
+                    else:
+                        pub_status, permalink = raw_status, DEFAULT_PROFILE_URL
                 except Exception as exc:
                     pub_status = "publish_error"
+                    permalink = DEFAULT_PROFILE_URL
                     print(f"[watch_ig] ERROR publishing {sc}: {redact_secrets(exc, max_len=180)}", file=sys.stderr)
+                if media_id:
+                    tg_res = send_telegram_teaser(
+                        media_kind="post",
+                        permalink=permalink,
+                        headline=str(meta.get("headline") or it["caption"][:120]),
+                        context=it["caption"][:220],
+                        image_path=out_png,
+                        importance_score=imp_score,
+                    )
+                    tg_status = str(tg_res.get("status") or "telegram_skipped")
             append_publish_log({
-                "shortcode": sc, "type": "post", "group": group, "provider": winner,
-                "media_id": media_id, "status": pub_status, "owner": credit, "url": ig_url,
+                "shortcode": sc, "type": "post", "media_kind": "post", "importance_score": imp_score,
+                "group": group, "provider": winner, "media_id": media_id,
+                "permalink": permalink if media_id else None, "telegram_status": tg_status,
+                "status": pub_status, "owner": credit, "url": ig_url,
             })
 
         save_used_ig_post(sc, {
@@ -431,8 +499,72 @@ def run_posts_group(
 
 
 # ---------------------------------------------------------------------------
-# Reels Lane (starsportsindia, sonysportsnetwork, sonylivindia)
+# Reels Lane (balanced cricket broadcaster + board/league rotation)
 # ---------------------------------------------------------------------------
+
+PRIORITY_REEL_BROADCASTERS = {
+    "starsportsindia",
+    "foxcricket",
+    "skysportscricket",
+    "7cricket",
+    "cricketcomau",
+    "bbl",
+    "icc",
+}
+REEL_BATCH_SIZE = 5
+
+
+def _select_reel_batch(handles: list[str], *, batch_size: int = REEL_BATCH_SIZE) -> tuple[list[str], int]:
+    """Rotate reels handles in balanced batches: 2 broadcasters + 3 boards/leagues.
+
+    Persists cursor in output/reel_candidates.json (already synced by state_sync.py)
+    so Apify usage stays controlled while covering all accounts over successive ticks.
+    """
+    if len(handles) <= batch_size:
+        return list(handles), 0
+
+    broadcasters = [h for h in handles if h.lower() in {"starsportsindia", "foxcricket", "skysportscricket", "7cricket"}]
+    others = [h for h in handles if h.lower() not in {"starsportsindia", "foxcricket", "skysportscricket", "7cricket"}]
+
+    prev_idx = 0
+    if REEL_CANDIDATES_PATH.exists():
+        try:
+            prev = json.loads(REEL_CANDIDATES_PATH.read_text(encoding="utf-8"))
+            prev_idx = int(prev.get("next_batch_index", 0))
+        except Exception:
+            prev_idx = 0
+
+    n_b = min(2, len(broadcasters))
+    n_o = max(0, batch_size - n_b)
+    chosen: list[str] = []
+    if broadcasters:
+        b_start = (prev_idx * n_b) % len(broadcasters)
+        for i in range(n_b):
+            chosen.append(broadcasters[(b_start + i) % len(broadcasters)])
+    if others:
+        o_start = (prev_idx * n_o) % len(others)
+        for i in range(n_o):
+            h = others[(o_start + i) % len(others)]
+            if h not in chosen:
+                chosen.append(h)
+
+    return chosen[:batch_size], (prev_idx + 1) % 1000
+
+
+def compute_reel_rank_score(
+    *,
+    adj_velocity: float,
+    owner: str,
+    highlight_score: float,
+    is_highlight_or_moment: bool,
+) -> float:
+    """Boost cricket highlights/moments and priority broadcasters over generic promos."""
+    owner_clean = (owner or "").lstrip("@").strip().lower()
+    broadcaster_mult = 1.25 if owner_clean in PRIORITY_REEL_BROADCASTERS else 1.0
+    hl_mult = 1.15 if is_highlight_or_moment else 0.85
+    score_mult = 1.0 + (0.8 * max(0.0, min(1.0, float(highlight_score))))
+    return round(float(adj_velocity) * score_mult * broadcaster_mult * hl_mult, 2)
+
 
 def run_reels_group(
     *,
@@ -443,24 +575,36 @@ def run_reels_group(
     provider: str | None,
     publish: bool,
     dry_run: bool,
+    max_reels: int = 1,
 ) -> int:
-    # Breaking-News Reservation Gate: reserve final 20 slots (quota_usage >= 80) for news posts
+    effective_max_reels = max(1, max_reels)
+    # Breaking-News Reservation Gate + Rolling 24h Reel Caps & Spacing
     if publish and not dry_run:
+        cap = check_daily_publish_caps("reel")
+        if not cap["allowed"]:
+            print(f"[watch_ig] REELS {cap['action'].upper()}: {cap['reason']} (skipping cleanly without marking unseen items seen)")
+            return 0
         try:
             usage, total = get_quota_status()
-            print(f"[watch_ig] Dynamic IG quota before Reels: {usage}/{total}")
+            print(f"[watch_ig] Dynamic IG quota before Reels: {usage}/{total} | caps={cap['counts']}")
             if usage >= BREAKING_NEWS_RESERVE_THRESHOLD or usage >= total:
                 print(
                     f"[watch_ig] SKIPPED_QUOTA_RESERVED_FOR_POSTS "
                     f"(quota_usage={usage}/{total}, threshold={BREAKING_NEWS_RESERVE_THRESHOLD})"
                 )
                 append_publish_log({
-                    "shortcode": None, "type": "reel", "media_id": None,
-                    "status": "SKIPPED_QUOTA_RESERVED_FOR_POSTS", "quota": f"{usage}/{total}",
+                    "shortcode": None, "type": "reel", "media_kind": "reel", "importance_score": None,
+                    "media_id": None, "status": "SKIPPED_QUOTA_RESERVED_FOR_POSTS", "quota": f"{usage}/{total}",
                 })
                 return 0
+            if usage >= 60 and effective_max_reels > 1:
+                print(f"[watch_ig] Quota at {usage}/{total} (>=60); throttling max_reels to 1.")
+                effective_max_reels = 1
         except Exception as exc:
             print(f"[watch_ig] WARN: Quota check failed ({redact_secrets(exc, max_len=180)})", file=sys.stderr)
+
+    batch_handles, next_batch_idx = _select_reel_batch(handles)
+    print(f"[watch_ig] Reels batch ({len(batch_handles)}/{len(handles)} handles): {batch_handles}")
 
     used_store = load_used_ig_posts()
     used_set = set(used_store["used_shortcodes"])
@@ -471,7 +615,7 @@ def run_reels_group(
     try:
         if provider == "apify_laptime":
             raw_items, billing = fetch_apify_laptime(
-                handles, lane="reels", group="reels", only_new=False, return_billing=True
+                batch_handles, lane="reels", group="reels", only_new=False, return_billing=True
             )
             winner_provider = "apify_laptime"
             print(
@@ -481,7 +625,7 @@ def run_reels_group(
             )
         else:
             raw_items, winner_provider = fetch_with_failover(
-                handles, lane="reels", group="reels", forced_provider=provider, exclude_urls=exclude_urls
+                batch_handles, lane="reels", group="reels", forced_provider=provider, exclude_urls=exclude_urls
             )
     except Exception as exc:
         print(f"[watch_ig] ALL IG Reel providers failed ({redact_secrets(exc, max_len=180)}). Falling back to YouTube Shorts RSS!", file=sys.stderr)
@@ -510,12 +654,18 @@ def run_reels_group(
         if age_mins < reel_min_age_mins or age_mins > reel_window_mins:
             continue
 
-        # Cricket-only filter BEFORE scoring
-        cricket_ok, cricket_reason = is_cricket_reel(
+        # Fail-closed cricket-only + contextful category allowlist via Vision BEFORE ranking
+        verdict = evaluate_reel_with_vision(
             it.get("caption", ""),
             thumbnail_url=it.get("displayUrl") or None,
             use_vision=True,
+            owner_handle=str(it.get("ownerUsername") or ""),
         )
+        cricket_ok = bool(verdict["is_cricket"])
+        cricket_reason = str(verdict["reason"])
+        hl_score = float(verdict.get("highlight_score", 0.0))
+        is_hl = bool(verdict.get("is_highlight_or_moment", False))
+
         base_vel = compute_velocity(it, age_mins)
         dur_raw = it.get("duration") or it.get("videoDuration")
         dur_s = float(dur_raw) if dur_raw is not None else None
@@ -524,31 +674,46 @@ def run_reels_group(
             print(f"[watch_ig] Skip Reel {sc}: {dur_note}")
             continue
 
+        rank_score = compute_reel_rank_score(
+            adj_velocity=adj_vel,
+            owner=str(it.get("ownerUsername") or ""),
+            highlight_score=hl_score,
+            is_highlight_or_moment=is_hl,
+        )
+
         candidates.append({
             **it,
             "age_mins": age_mins,
             "duration_s": dur_s,
             "duration_note": dur_note,
             "is_cricket": cricket_ok,
+            "is_highlight_or_moment": is_hl,
+            "highlight_score": hl_score,
+            "reel_category": str(verdict.get("reel_category") or ""),
+            "featured_entities": list(verdict.get("featured_entities") or []),
+            "context_summary": str(verdict.get("context_summary") or ""),
             "cricket_reason": cricket_reason,
             "raw_velocity": base_vel,
             "velocity": adj_vel,
+            "rank_score": rank_score,
             "published_ist": format_ist(dt),
         })
 
-    # Rank cricket-only candidates by velocity (or newest)
+    # Rank cricket-only candidates by highlight- & broadcaster-boosted velocity (or newest)
     cricket_only = [c for c in candidates if c["is_cricket"]]
     if rank_by == "velocity":
-        cricket_only.sort(key=lambda c: c["velocity"], reverse=True)
+        cricket_only.sort(key=lambda c: c["rank_score"], reverse=True)
     else:
         cricket_only.sort(key=lambda c: c["age_mins"])
 
-    # Persist all evaluated candidates for auditability
+    # Persist all evaluated candidates + batch cursor for auditability & rotation
     REEL_CANDIDATES_PATH.parent.mkdir(parents=True, exist_ok=True)
     REEL_CANDIDATES_PATH.write_text(
         json.dumps({
             "generated_at": now.isoformat(),
             "provider": winner_provider,
+            "batch_handles": batch_handles,
+            "next_batch_index": next_batch_idx,
             "window_mins": reel_window_mins,
             "min_age_mins": reel_min_age_mins,
             "rank_by": rank_by,
@@ -562,82 +727,122 @@ def run_reels_group(
     for c in candidates:
         print(
             f"  shortcode={c['shortcode']} | owner=@{c['ownerUsername']} | age_mins={c['age_mins']} | "
-            f"playCount={c['playCount']} | likeCount={c['likeCount']} | is_cricket={c['is_cricket']} | "
-            f"velocity={c['velocity']} | reason={c['cricket_reason']}"
+            f"playCount={c['playCount']} | is_cricket={c['is_cricket']} | hl={c['is_highlight_or_moment']}({c['highlight_score']}) | "
+            f"rank_score={c['rank_score']} | reason={c['cricket_reason']}"
         )
 
     if not cricket_only:
-        print("[watch_ig] No eligible cricket Reels found in window.")
+        print("[watch_ig] No eligible cricket Reels passed Vision in window. Skipping cleanly.")
         return 0
 
-    winner = cricket_only[0]
-    print(
-        f"[watch_ig] WINNER REEL: {winner['shortcode']} (@{winner['ownerUsername']}) | "
-        f"age_mins={winner['age_mins']} | playCount={winner['playCount']} | velocity={winner['velocity']}"
-    )
+    winners = cricket_only[:effective_max_reels]
+    for w in winners:
+        print(
+            f"[watch_ig] WINNER REEL: {w['shortcode']} (@{w['ownerUsername']}) | "
+            f"age_mins={w['age_mins']} | playCount={w['playCount']} | "
+            f"hl_score={w['highlight_score']} | rank_score={w['rank_score']}"
+        )
 
     if dry_run:
-        return 1
+        return len(winners)
 
-    # Lazy enrich winning Reel only if missing timestamp/playable URL
-    if not winner.get("videoUrl"):
-        if winner_provider == "igramapi":
-            enriched = enrich_igramapi_media(winner.get("url") or winner["shortcode"])
-            if enriched and enriched.get("videoUrl"):
-                winner["videoUrl"] = enriched["videoUrl"]
-        elif winner_provider == "scrapeeverything":
-            enriched = enrich_scrapeeverything_post(winner.get("url") or winner["shortcode"])
-            if enriched and enriched.get("videoUrl"):
-                winner["videoUrl"] = enriched["videoUrl"]
+    published_count = 0
+    for idx, winner in enumerate(winners):
+        if not winner.get("videoUrl"):
+            if winner_provider == "igramapi":
+                enriched = enrich_igramapi_media(winner.get("url") or winner["shortcode"])
+                if enriched and enriched.get("videoUrl"):
+                    winner["videoUrl"] = enriched["videoUrl"]
+            elif winner_provider == "scrapeeverything":
+                enriched = enrich_scrapeeverything_post(winner.get("url") or winner["shortcode"])
+                if enriched and enriched.get("videoUrl"):
+                    winner["videoUrl"] = enriched["videoUrl"]
 
-    sc = winner["shortcode"]
-    credit = f"@{winner['ownerUsername'] or 'instagram'}"
-    ig_url = winner.get("url") or f"https://www.instagram.com/reel/{sc}/"
-    video_url = winner.get("videoUrl") or ig_url
-    REELS_DIR.mkdir(parents=True, exist_ok=True)
-    out_mp4 = REELS_DIR / f"{sc}.mp4"
-    out_txt = REELS_DIR / f"{sc}.txt"
+        sc = winner["shortcode"]
+        credit = format_source_credit("ig", winner["ownerUsername"] or "instagram")
+        ig_url = winner.get("url") or f"https://www.instagram.com/reel/{sc}/"
+        video_url = winner.get("videoUrl") or ig_url
+        REELS_DIR.mkdir(parents=True, exist_ok=True)
+        out_mp4 = REELS_DIR / f"{sc}.mp4"
+        out_txt = REELS_DIR / f"{sc}.txt"
 
-    local_mp4 = download_reel_mp4(video_url, TEMP_DIR / f"{sc}.mp4")
-    rc, _ = _run_streaming([
-        sys.executable, "-u", "pipeline/make_reel_overlay.py",
-        "--video", str(local_mp4),
-        "--topic", winner.get("caption") or f"Cricket Reel from {credit}",
-        "--credit", credit,
-        "--output", str(out_mp4),
-        "--caption-out", str(out_txt),
-    ])
-    if local_mp4.parent == TEMP_DIR and local_mp4.exists():
-        local_mp4.unlink(missing_ok=True)
-    if rc != 0:
-        raise RuntimeError(f"make_reel_overlay.py failed for {sc} (exit {rc})")
+        local_mp4 = download_reel_mp4(video_url, TEMP_DIR / f"{sc}.mp4")
+        overlay_cmd = [
+            sys.executable, "-u", "pipeline/make_reel_overlay.py",
+            "--video", str(local_mp4),
+            "--topic", winner.get("caption") or f"Cricket Reel from {credit}",
+            "--credit", credit,
+            "--source-type", "ig",
+            "--output", str(out_mp4),
+            "--caption-out", str(out_txt),
+        ]
+        if winner.get("reel_category"):
+            overlay_cmd.extend(["--reel-category", str(winner["reel_category"])])
+        if winner.get("featured_entities"):
+            overlay_cmd.extend(["--featured-entities", ",".join(winner["featured_entities"])])
+        if winner.get("context_summary"):
+            overlay_cmd.extend(["--context-summary", str(winner["context_summary"])])
+        rc, ov_out = _run_streaming(overlay_cmd)
+        if local_mp4.parent == TEMP_DIR and local_mp4.exists():
+            local_mp4.unlink(missing_ok=True)
+        if rc != 0:
+            raise RuntimeError(f"make_reel_overlay.py failed for {sc} (exit {rc})")
+        if "SKIP_REASON=reel_too_long" in ov_out:
+            print(f"[watch_ig] SKIP Reel {sc}: exceeds 180s cutoff.")
+            save_used_ig_post(sc, {"type": "reel", "group": "reels", "owner": credit, "url": ig_url, "publish_status": "skipped_reel_too_long", "ig_media_id": None})
+            append_publish_log({"shortcode": sc, "type": "reel", "media_kind": "reel", "importance_score": None, "group": "reels", "provider": winner_provider, "media_id": None, "status": "skipped_reel_too_long", "owner": credit, "url": ig_url})
+            continue
 
-    pub_status = "rendered_only"
-    media_id = None
-    if publish:
-        try:
-            pub_status, media_id = invoke_publish_ig(
-                out_mp4,
-                out_txt,
-                meta_path=out_mp4.with_suffix(".meta.json"),
-                dry_run=False,
-            )
-        except Exception as exc:
-            pub_status = "publish_error"
-            print(f"[watch_ig] ERROR publishing Reel {sc}: {redact_secrets(exc, max_len=180)}", file=sys.stderr)
-        append_publish_log({
-            "shortcode": sc, "type": "reel", "group": "reels", "provider": winner_provider,
-            "media_id": media_id, "status": pub_status, "owner": credit, "url": ig_url,
-            "velocity": winner["velocity"], "playCount": winner["playCount"],
+        pub_status = "rendered_only"
+        media_id = None
+        if publish:
+            permalink = DEFAULT_PROFILE_URL
+            tg_status = "telegram_skipped"
+            try:
+                raw_status, media_id = invoke_publish_ig(
+                    out_mp4,
+                    out_txt,
+                    meta_path=out_mp4.with_suffix(".meta.json"),
+                    dry_run=False,
+                )
+                if "|" in raw_status:
+                    pub_status, permalink = raw_status.split("|", 1)
+                else:
+                    pub_status = raw_status
+            except Exception as exc:
+                pub_status = "publish_error"
+                print(f"[watch_ig] ERROR publishing Reel {sc}: {redact_secrets(exc, max_len=180)}", file=sys.stderr)
+            if media_id:
+                cover_jpg = out_mp4.with_name(f"{out_mp4.stem}_cover.jpg")
+                tg_res = send_telegram_teaser(
+                    media_kind="reel",
+                    permalink=permalink,
+                    headline=str(winner.get("context_summary") or winner.get("caption") or f"Cricket Reel from {credit}")[:120],
+                    context=str(winner.get("context_summary") or ""),
+                    image_path=cover_jpg if cover_jpg.exists() else None,
+                    importance_score=None,
+                )
+                tg_status = str(tg_res.get("status") or "telegram_skipped")
+            append_publish_log({
+                "shortcode": sc, "type": "reel", "media_kind": "reel", "importance_score": None,
+                "group": "reels", "provider": winner_provider, "media_id": media_id,
+                "permalink": permalink if media_id else None, "telegram_status": tg_status,
+                "status": pub_status, "owner": credit, "url": ig_url,
+                "velocity": winner["velocity"], "rank_score": winner["rank_score"], "playCount": winner["playCount"],
+            })
+
+        save_used_ig_post(sc, {
+            "type": "reel", "group": "reels", "provider": winner_provider, "owner": credit,
+            "published_at": winner.get("timestamp"), "published_ist": winner["published_ist"],
+            "url": ig_url, "playCount": winner["playCount"], "velocity": winner["velocity"],
+            "rank_score": winner["rank_score"], "publish_status": pub_status, "ig_media_id": media_id,
         })
+        published_count += 1
+        if publish and pub_status == "published" and idx < len(winners) - 1:
+            print("[watch_ig] Pausing 30s between back-to-back Reels...", flush=True)
+            time.sleep(30)
 
-    save_used_ig_post(sc, {
-        "type": "reel", "group": "reels", "provider": winner_provider, "owner": credit,
-        "published_at": winner.get("timestamp"), "published_ist": winner["published_ist"],
-        "url": ig_url, "playCount": winner["playCount"], "velocity": winner["velocity"],
-        "publish_status": pub_status, "ig_media_id": media_id,
-    })
-    return 1
+    return published_count
 
 
 def main() -> int:
@@ -649,8 +854,9 @@ def main() -> int:
     parser.add_argument("--provider", default=None, help="Force a specific provider adapter (e.g. apify_laptime).")
     parser.add_argument("--max-age-hours", type=int, default=6, help="Max post age in hours (posts lanes).")
     parser.add_argument("--max-posts", type=int, default=None, help="Optional cap on posts per cycle.")
-    parser.add_argument("--reel-window-mins", type=int, default=90, help="Reel lookback window in minutes.")
+    parser.add_argument("--reel-window-mins", type=int, default=180, help="Reel lookback window in minutes.")
     parser.add_argument("--reel-min-age-mins", type=int, default=15, help="Minimum Reel age before ranking.")
+    parser.add_argument("--max-reels", type=int, default=1, help="Max winning Reels to publish per cycle (default 1).")
     parser.add_argument("--rank-by", choices=["velocity", "newest"], default="velocity")
     parser.add_argument("--only-new", action="store_true", default=None, help="Force onlyNew=true on apify_laptime.")
     parser.add_argument("--publish", action="store_true", help="Auto-publish via pipeline/publish_ig.py.")
@@ -671,6 +877,7 @@ def main() -> int:
                     provider=args.provider,
                     publish=args.publish,
                     dry_run=args.dry_run,
+                    max_reels=args.max_reels,
                 )
             else:
                 run_posts_group(

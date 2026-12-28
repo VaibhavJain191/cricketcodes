@@ -49,13 +49,15 @@ MAX_ASPECT = 1.91
 
 MAX_CAPTION_CHARS = 2200
 MAX_HASHTAGS = 5
-MAX_ALT_TEXT_CHARS = 1000
+MAX_ALT_TEXT_CHARS = 250
 MAX_AUDIO_NAME_CHARS = 60
 MAX_POLL_JSON_CHARS = 200
 DEFAULT_THUMB_OFFSET_MS = 2000
+MAX_REEL_DURATION_MS = 180_000  # Instagram non-recommendation cutoff (180s)
 
 REEL_POLL_INTERVAL_SECONDS = 30
 REEL_POLL_MAX_SECONDS = 300  # 5 minutes
+DEFAULT_PROFILE_URL = "https://www.instagram.com/cricketcodes/"
 
 load_dotenv(ROOT_DIR / ".env")
 
@@ -599,6 +601,37 @@ def publish_container_idempotent(
     raise RuntimeError(f"Failed to publish container {container_id}")
 
 
+def fetch_media_permalink(base_url: str, media_id: str, token: str) -> str:
+    """Fetch exact live Instagram permalink for a published media_id.
+
+    Falls back gracefully to https://www.instagram.com/cricketcodes/ on any error
+    so a permalink lookup hiccup never breaks publishing.
+    """
+    if not media_id:
+        return DEFAULT_PROFILE_URL
+    try:
+        resp = requests.get(
+            f"{base_url}/{media_id}",
+            headers=auth_headers(token),
+            params={"fields": "permalink"},
+            timeout=20,
+        )
+        data = _check_graph_response(resp, "fetch media permalink")
+        link = str(data.get("permalink") or "").strip()
+        if link.startswith(("http://", "https://")):
+            return link
+    except Exception as exc:
+        safe_err = redact_secrets(exc, max_len=180)
+        if token and token in safe_err:
+            safe_err = safe_err.replace(token, "[REDACTED]")
+        print(
+            f"[publish_ig] WARN: Permalink lookup failed for {media_id} "
+            f"({safe_err}); falling back to {DEFAULT_PROFILE_URL}",
+            file=sys.stderr,
+        )
+    return DEFAULT_PROFILE_URL
+
+
 def publish_image(
     media_path: Path,
     caption: str,
@@ -703,13 +736,17 @@ def publish_media(
             cover_upload_path = None
             thumb_offset_ms = None
         else:
+            dur_ms = probe_video_duration_ms(media_path)
+            if dur_ms is not None and dur_ms > MAX_REEL_DURATION_MS:
+                raise ValueError(
+                    f"Reel duration {dur_ms / 1000:.1f}s exceeds Instagram's 180s recommendation cutoff; aborting publish."
+                )
             upload_path, temp_local = prepare_reel(media_path)
             if cover_image_path and Path(cover_image_path).exists():
                 cover_upload_path, temp_cover_local = prepare_image(Path(cover_image_path), enforce_reel_cover=True)
                 thumb_offset_ms = None
             else:
                 cover_upload_path = None
-                dur_ms = probe_video_duration_ms(media_path)
                 thumb_offset_ms = (
                     min(DEFAULT_THUMB_OFFSET_MS, max(0, dur_ms - 250)) if dur_ms is not None else DEFAULT_THUMB_OFFSET_MS
                 )
@@ -759,6 +796,8 @@ def publish_media(
                 container_payload["trial_params"] = {"graduation_strategy": "MANUAL"}
 
         if dry_run:
+            ht_count = len(HASHTAG_TOKEN_RE.findall(clean_caption))
+            meta_fields = [k for k in container_payload.keys() if k not in {"image_url", "video_url", "caption"}]
             print("\n[publish_ig] === DRY RUN — No Cloudinary upload or IG publish executed ===")
             print(f"  Endpoint        : POST {base_url}/{ig_user_id}/media")
             print(f"  Auth header     : Authorization: Bearer <redacted>")
@@ -767,6 +806,9 @@ def publish_media(
                 print(f"  Cover image     : {cover_upload_path} ({cover_upload_path.stat().st_size:,} bytes)")
             print(f"  Resource type   : {resource_type}")
             print(f"  Quota           : {quota_usage}/{quota_total} used")
+            print(f"  Hashtag count   : {ht_count}/{MAX_HASHTAGS}")
+            print(f"  Alt text        : {container_payload.get('alt_text')!r}")
+            print(f"  Metadata fields : {meta_fields}")
             print(f"  Container body  :\n{json.dumps(container_payload, indent=2, ensure_ascii=False)}")
             print(f"  Publish step    : POST {base_url}/{ig_user_id}/media_publish {{'creation_id': '<container_id>'}}")
             print(f"  Cleanup step    : cloudinary.uploader.destroy('<public_id>', resource_type='{resource_type}')")
@@ -776,6 +818,9 @@ def publish_media(
                 "media_id": None,
                 "quota_usage": quota_usage,
                 "quota_total": quota_total,
+                "hashtag_count": ht_count,
+                "alt_text": container_payload.get("alt_text"),
+                "metadata_fields": meta_fields,
                 "container_payload": container_payload,
             }
 
@@ -825,11 +870,14 @@ def publish_media(
 
         # 7. Publish with idempotent timeout handling
         media_id = publish_container_idempotent(base_url, ig_user_id, container_id, token)
+        permalink = fetch_media_permalink(base_url, media_id, token)
+        print(f"[publish_ig] PERMALINK={permalink}")
         return {
             "status": "published",
             "media_kind": media_kind,
             "container_id": container_id,
             "media_id": media_id,
+            "permalink": permalink,
             "quota_usage": quota_usage + 1,
             "quota_total": quota_total,
         }

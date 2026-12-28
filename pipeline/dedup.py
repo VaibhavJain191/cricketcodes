@@ -34,19 +34,26 @@ STORY_WINDOW_HOURS = 48
 
 try:
     from pipeline.llm_client import call_llm_json
+    from pipeline.security import redact_secrets
 except ImportError:
     from llm_client import call_llm_json
+    from security import redact_secrets
 
-# Fast keyword pre-filter for obvious non-cricket posts on multi-sport broadcaster pages
+# Hard pre-filter blocklist for obvious non-cricket / entertainment / promo captions
+# (rejected BEFORE Vision even if loose words like "final", "series", or "match" appear)
 NON_CRICKET_KEYWORDS = (
+    "trailer", "teaser", "web series", "movie", "cinema", "new episode",
+    "streaming now", "now streaming", "watch episode", "official trailer",
+    "kapil", "kapil sharma", "big boss", "bigg boss", "sonyliv", "netflix",
+    "prime video", "hotstar specials", "scam 1992", "mirzapur", "shark tank",
+    "kbc", "kaun banega crorepati", "indian idol",
     "kabaddi", "pro kabaddi", "pkl", "football", "isl ", "premier league", "la liga",
     "champions league", "f1", "formula 1", "formula one", "moto gp", "motogp",
     "ufc", "wwe", "boxing", "tennis", "wimbledon", "us open", "french open",
     "badminton", "hockey", "pro hockey", "fih", "nba", "basketball", "chess",
     "athletics", "olympics swimming", "fifa", "bundesliga", "serie a", "ucl",
-    "biggboss", "bigg boss", "web series", "movie trailer", "new movie",
-    "streaming now on sonyliv", "scam 1992", "mirzapur", "shark tank", "kbc",
-    "kaun banega crorepati", "indian idol", "kapil sharma",
+    "fantasy app", "betting", "dream11", "my11circle", "1xbet", "parimatch",
+    "promo code", "download app", "use code",
 )
 
 CRICKET_KEYWORDS = (
@@ -351,50 +358,177 @@ Return JSON ONLY:
 
 
 # ---------------------------------------------------------------------------
-# Cricket-Only Filter for Broadcaster Reels (keyword reject + Vision check)
+# Fail-Closed Cricket-Only & Contextful Highlight Reels Filter
 # ---------------------------------------------------------------------------
+
+ALLOWED_REEL_CATEGORIES = {
+    "match_highlight",
+    "player_moment",
+    "milestone_stat",
+    "press_conference",
+}
+REJECTED_REEL_CATEGORIES = {
+    "promo_ad",
+    "studio_banter",
+    "meme_edit",
+    "crowd_filler",
+    "non_cricket",
+}
+
+
+def evaluate_reel_with_vision(
+    caption: str,
+    thumbnail_url: str | None = None,
+    use_vision: bool = True,
+    owner_handle: str = "",
+) -> dict[str, Any]:
+    """Fail-closed Reels verifier with strict category allowlist and context checks.
+
+    1. Hard pre-filter blocklist rejects trailers/movies/entertainment/other sports/betting
+       BEFORE Vision (never tricked by loose words like 'final', 'series', 'match').
+    2. Requires Gemini Vision returning reel_category, featured_entities, context_summary,
+       and has_sufficient_context.
+    3. Strict allowlist: ONLY match_highlight, player_moment, milestone_stat, press_conference.
+    4. Requires has_sufficient_context == True AND EITHER:
+       - highlight_score >= 0.70 with at least one Tier-1 entity, OR
+       - highlight_score >= 0.80 from one of our 14 verified cricket accounts.
+    5. Fails closed on missing thumbnail, HTTP error, or Gemini Vision timeout/error.
+    """
+    def _reject(reason: str, category: str = "non_cricket", is_promo: bool = False) -> dict[str, Any]:
+        return {
+            "is_cricket": False,
+            "is_promo_or_entertainment": is_promo,
+            "is_highlight_or_moment": False,
+            "highlight_score": 0.0,
+            "reel_category": category,
+            "featured_entities": [],
+            "context_summary": "",
+            "has_sufficient_context": False,
+            "reason": reason,
+        }
+
+    lower = f" {(caption or '').lower()} "
+    for bad in NON_CRICKET_KEYWORDS:
+        if bad in lower:
+            return _reject(f"blocked_keyword:{bad.strip()}", category="non_cricket", is_promo=True)
+
+    if not use_vision:
+        return _reject("fail_closed:vision_disabled")
+
+    if not thumbnail_url or not str(thumbnail_url).startswith(("http://", "https://")):
+        return _reject("fail_closed:missing_thumbnail")
+
+    try:
+        from pipeline.importance_gate import is_verified_reel_account, match_priority_entities
+    except ImportError:
+        from importance_gate import is_verified_reel_account, match_priority_entities
+
+    try:
+        resp = requests.get(
+            thumbnail_url,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=10,
+        )
+        if not resp.ok or len(resp.content) <= 4000:
+            return _reject(f"fail_closed:thumbnail_http_{resp.status_code}")
+        ctype = resp.headers.get("Content-Type", "image/jpeg").split(";", 1)[0].strip()
+        res = call_llm_json(
+            "You are a strict cricket video editor classifying Instagram Reels. Return valid JSON ONLY.",
+            (
+                f"Account: @{owner_handle.lstrip('@') if owner_handle else 'unknown'}\n"
+                f"Caption: {(caption or '')[:550]}\n\n"
+                "Inspect the attached thumbnail AND caption carefully.\n"
+                "Return JSON ONLY:\n"
+                "{\n"
+                '  "is_cricket": bool,\n'
+                '  "is_promo_or_entertainment": bool,\n'
+                '  "is_highlight_or_moment": bool,\n'
+                '  "highlight_score": 0.0-1.0,\n'
+                '  "reel_category": "match_highlight|player_moment|milestone_stat|press_conference|promo_ad|studio_banter|meme_edit|crowd_filler|non_cricket",\n'
+                '  "featured_entities": ["player, team, franchise, or board visibly shown or named"],\n'
+                '  "context_summary": "1 concise factual sentence (who, what happened, match/situation — zero invented stats)",\n'
+                '  "has_sufficient_context": bool,\n'
+                '  "reason": "short explanation"\n'
+                "}\n\n"
+                "STRICT RULES:\n"
+                "- is_cricket=true ONLY if it depicts cricket match action, a cricket stadium/pitch, cricket equipment, or a real cricketer/press conference.\n"
+                "- Choose reel_category accurately. Use 'press_conference' ONLY when it contains a real quote/news point.\n"
+                "- Reject promos/ads/trailers ('promo_ad'), studio chat/jokes ('studio_banter'), memes/fan edits ('meme_edit'), generic crowd shots ('crowd_filler'), and other sports/movies ('non_cricket').\n"
+                "- has_sufficient_context=false if caption + thumbnail is vague (e.g., 'Wait for it', 'Goosebumps', 'Unbelievable') with no identifiable player/team/match context.\n"
+                "- Give highlight_score 0.75-1.0 for crisp wickets, catches, sixes, finishes, milestones, and player reactions; <=0.35 for studio clips or promos."
+            ),
+            provider="gemini",
+            temperature=0.0,
+            image_bytes=resp.content,
+            image_mime_type=ctype if ctype.startswith("image/") else "image/jpeg",
+            timeout=20,
+        )
+
+        is_cric = bool(res.get("is_cricket", False))
+        is_promo = bool(res.get("is_promo_or_entertainment", False))
+        is_hl = bool(res.get("is_highlight_or_moment", False))
+        category = str(res.get("reel_category") or "non_cricket").strip().lower()
+        entities_raw = res.get("featured_entities")
+        featured = [str(e).strip() for e in (entities_raw if isinstance(entities_raw, list) else []) if str(e).strip()][:8]
+        context_summary = str(res.get("context_summary") or "").strip()
+        has_context = bool(res.get("has_sufficient_context", False))
+        reason = str(res.get("reason") or "").strip()
+        try:
+            hl_score = max(0.0, min(1.0, float(res.get("highlight_score", 0.7 if is_hl else 0.2))))
+        except Exception:
+            hl_score = 0.0
+
+        if is_promo or category in REJECTED_REEL_CATEGORIES or category not in ALLOWED_REEL_CATEGORIES:
+            return _reject(
+                f"rejected_category:{category} ({reason})",
+                category=category if category in REJECTED_REEL_CATEGORIES else "promo_ad",
+                is_promo=True,
+            )
+        if not is_cric:
+            return _reject(f"vision_not_cricket:{reason}", category="non_cricket")
+        if not has_context:
+            return _reject(f"insufficient_context:{reason}", category=category)
+
+        # Tier-1 entity check vs verified cricket account high-bar check
+        entity_blob = f"{caption or ''} {' '.join(featured)} {context_summary}"
+        ent_match = match_priority_entities(entity_blob)
+        verified_acct = is_verified_reel_account(owner_handle)
+        tier1_pass = hl_score >= 0.70 and ent_match["has_tier1_entity"]
+        verified_pass = hl_score >= 0.80 and verified_acct and category == "match_highlight"
+
+        if not (tier1_pass or verified_pass):
+            return _reject(
+                f"below_highlight_bar(score={hl_score:.2f},tier1={ent_match['has_tier1_entity']},verified={verified_acct},cat={category})",
+                category=category,
+            )
+
+        return {
+            "is_cricket": True,
+            "is_promo_or_entertainment": False,
+            "is_highlight_or_moment": True if category in {"match_highlight", "player_moment", "milestone_stat"} else is_hl,
+            "highlight_score": round(hl_score, 2),
+            "reel_category": category,
+            "featured_entities": featured,
+            "context_summary": context_summary,
+            "has_sufficient_context": True,
+            "reason": f"vision_ok:{category}({hl_score:.2f}) {reason}",
+        }
+    except Exception as exc:
+        # FAIL CLOSED: never fall back to keyword-only approval on Vision timeout/error
+        return _reject(f"vision_failed_closed:{redact_secrets(exc, max_len=120)}")
+
 
 def is_cricket_reel(
     caption: str,
     thumbnail_url: str | None = None,
     use_vision: bool = True,
+    owner_handle: str = "",
 ) -> tuple[bool, str]:
-    """Fast non-cricket keyword reject followed by optional Gemini Vision thumbnail check."""
-    lower = (caption or "").lower()
-    has_cricket_kw = any(k in lower for k in CRICKET_KEYWORDS)
-    has_non_cricket_kw = any(k in lower for k in NON_CRICKET_KEYWORDS)
-
-    if has_non_cricket_kw and not has_cricket_kw:
-        return False, "matched non-cricket keyword without cricket terms"
-
-    if has_cricket_kw and not has_non_cricket_kw:
-        return True, "matched cricket keyword"
-
-    if use_vision and thumbnail_url and thumbnail_url.startswith("http"):
-        try:
-            resp = requests.get(
-                thumbnail_url,
-                headers={"User-Agent": "Mozilla/5.0"},
-                timeout=10,
-            )
-            if resp.ok and len(resp.content) > 4000:
-                ctype = resp.headers.get("Content-Type", "image/jpeg").split(";", 1)[0].strip()
-                res = call_llm_json(
-                    "You classify social media video thumbnails. Return valid JSON ONLY.",
-                    (
-                        f"Caption: {caption[:400]}\n\n"
-                        "Is this Instagram Reel specifically about CRICKET (players, match action, "
-                        "commentary, press conference, cricket analysis) — NOT football, kabaddi, "
-                        "tennis, movies, entertainment, or other sports?\n"
-                        'Return JSON ONLY: {"is_cricket": true/false, "reason": "short"}'
-                    ),
-                    provider="gemini",
-                    temperature=0.0,
-                    image_bytes=resp.content,
-                    image_mime_type=ctype if ctype.startswith("image/") else "image/jpeg",
-                )
-                return bool(res.get("is_cricket", False)), f"vision: {res.get('reason', '')}"
-        except Exception as exc:
-            return has_cricket_kw, f"vision unavailable ({exc}); cricket_kw={has_cricket_kw}"
-
-    return has_cricket_kw, "keyword fallback (no thumbnail/vision)"
+    """Backward-compatible wrapper returning (accepted_cricket_bool, reason)."""
+    res = evaluate_reel_with_vision(
+        caption,
+        thumbnail_url=thumbnail_url,
+        use_vision=use_vision,
+        owner_handle=owner_handle,
+    )
+    return bool(res["is_cricket"]), str(res["reason"])

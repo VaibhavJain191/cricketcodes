@@ -54,7 +54,9 @@ try:
     )
     from pipeline.publish_ig import get_quota_status
     from pipeline.security import redact_secrets
-    from pipeline.make_post import check_subject_story_cooldown, record_used_photo
+    from pipeline.make_post import check_subject_story_cooldown, format_source_credit, record_used_photo
+    from pipeline.importance_gate import check_daily_publish_caps, score_post_importance
+    from pipeline.notify_telegram import DEFAULT_PROFILE_URL, send_telegram_teaser
 except ImportError:
     from dedup import (
         append_publish_log,
@@ -66,12 +68,16 @@ except ImportError:
     )
     from publish_ig import get_quota_status
     from security import redact_secrets
-    from make_post import check_subject_story_cooldown, record_used_photo
+    from make_post import check_subject_story_cooldown, format_source_credit, record_used_photo
+    from importance_gate import check_daily_publish_caps, score_post_importance
+    from notify_telegram import DEFAULT_PROFILE_URL, send_telegram_teaser
 
 TAG_RE = re.compile(r"<[^>]+>")
 PHOTO_SOURCE_RE = re.compile(r"PHOTO_SOURCE=([a-z0-9_-]+)")
+SKIP_REASON_RE = re.compile(r"SKIP_REASON=([a-z0-9_-]+)")
 POST_META_RE = re.compile(r"POST_META_JSON=(\{.*\})")
 MEDIA_ID_RE = re.compile(r"PUBLISHED media_id=([A-Za-z0-9_-]+)")
+PERMALINK_RE = re.compile(r"PERMALINK=(https?://\S+)")
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
 
 
@@ -193,10 +199,31 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
                 save_used_url(it["url"], {"title": it["title"], "status": "skipped_duplicate"})
                 continue
 
+            outlet_name = format_source_credit("web", it["url"])
+            imp = score_post_importance(
+                headline=it["title"],
+                summary=it["summary"],
+                source=outlet_name,
+                text=story_text,
+            )
+            imp_score = int(imp["score"])
+            if not imp["pass"]:
+                print(f"[watch_web_news] SKIP LOW IMPORTANCE (score={imp_score}): {it['title']} ({imp['reason']})")
+                save_used_url(it["url"], {"title": it["title"], "status": "skipped_low_importance", "importance_score": imp_score, "reason": imp["reason"]})
+                append_publish_log({"shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_kind": "post", "importance_score": imp_score, "media_id": None, "status": "skipped_low_importance", "url": it["url"]})
+                continue
+
             if publish:
+                cap = check_daily_publish_caps("post", importance_score=imp_score)
+                if not cap["allowed"]:
+                    if cap["action"] == "defer":
+                        print(f"[watch_web_news] DEFER (spacing): {it['title']} — {cap['reason']} (leaving unseen for later tick)")
+                        continue
+                    print(f"[watch_web_news] CAP REACHED: {cap['reason']} — stopping post loop cleanly.")
+                    break
                 try:
                     usage, total = get_quota_status()
-                    print(f"[watch_web_news] Dynamic IG quota: {usage}/{total}")
+                    print(f"[watch_web_news] Dynamic IG quota: {usage}/{total} | caps={cap['counts']}")
                     if usage >= total:
                         print("[watch_web_news] Quota exhausted; stopping publish loop cleanly.")
                         break
@@ -211,7 +238,8 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
                 "-u",
                 "pipeline/make_post.py",
                 "--text", story_text,
-                "--source", "ESPNcricinfo",
+                "--source", outlet_name,
+                "--source-type", "web",
                 "--article-url", it["url"],
                 "--output", str(out_png),
                 "--caption-out", str(out_txt),
@@ -224,8 +252,17 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
 
             m_src = PHOTO_SOURCE_RE.search(output)
             photo_source = m_src.group(1) if m_src else "unknown"
+            m_skip = SKIP_REASON_RE.search(output)
+            skip_reason = m_skip.group(1) if m_skip else ""
             m_meta = POST_META_RE.search(output)
             meta = json.loads(m_meta.group(1)) if m_meta else {}
+
+            if skip_reason == "no_fresh_photo" or photo_source == "none":
+                pub_status = "skipped_no_fresh_photo"
+                print(f"[watch_web_news] SKIP (no fresh photo): {it['title']} -> marking seen.")
+                save_used_url(it["url"], {"title": it["title"], "status": pub_status, "ig_media_id": None})
+                append_publish_log({"shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_kind": "post", "importance_score": imp_score, "media_id": None, "status": pub_status, "url": it["url"]})
+                continue
 
             # Post-LLM cooldown check using Gemini's exact extracted subject_name & headline
             post_cd = check_subject_story_cooldown(
@@ -238,12 +275,12 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
             if post_cd["skip"]:
                 pub_status = "skipped_cooldown"
                 print(f"[watch_web_news] SKIP COOLDOWN (post-LLM): {it['title']} ({post_cd['reason']})")
-                append_publish_log({"shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_id": None, "status": pub_status, "url": it["url"]})
+                append_publish_log({"shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_kind": "post", "importance_score": imp_score, "media_id": None, "status": pub_status, "url": it["url"]})
             elif publish:
                 if photo_source == "gradient":
                     pub_status = "skipped_gradient_fallback"
                     print(f"[watch_web_news] QUALITY GATE: Skipping publish for {it['slug']} (blank gradient fallback).")
-                    append_publish_log({"shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_id": None, "status": pub_status, "url": it["url"]})
+                    append_publish_log({"shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_kind": "post", "importance_score": imp_score, "media_id": None, "status": pub_status, "url": it["url"]})
                 else:
                     p_cmd = [
                         sys.executable, "-u", "pipeline/publish_ig.py",
@@ -254,13 +291,32 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
                     if sidecar.exists():
                         p_cmd.extend(["--meta-json", str(sidecar)])
                     p_rc, p_out = _run_streaming(p_cmd)
+                    permalink = DEFAULT_PROFILE_URL
+                    tg_status = "telegram_skipped"
                     if p_rc == 0:
                         m_id = MEDIA_ID_RE.search(p_out)
                         media_id = m_id.group(1) if m_id else None
+                        m_pl = PERMALINK_RE.search(p_out)
+                        if m_pl:
+                            permalink = m_pl.group(1)
                         pub_status = "published"
                     else:
                         pub_status = "publish_error"
-                    append_publish_log({"shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_id": media_id, "status": pub_status, "url": it["url"]})
+                    if media_id:
+                        tg_res = send_telegram_teaser(
+                            media_kind="post",
+                            permalink=permalink,
+                            headline=str(meta.get("headline") or it["title"]),
+                            context=it["summary"][:220],
+                            image_path=out_png,
+                            importance_score=imp_score,
+                        )
+                        tg_status = str(tg_res.get("status") or "telegram_skipped")
+                    append_publish_log({
+                        "shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_kind": "post",
+                        "importance_score": imp_score, "media_id": media_id, "permalink": permalink if media_id else None,
+                        "telegram_status": tg_status, "status": pub_status, "url": it["url"],
+                    })
 
             save_used_url(it["url"], {"title": it["title"], "status": pub_status, "ig_media_id": media_id})
             if media_id:
@@ -269,7 +325,7 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
                     headline=str(meta.get("headline") or it["title"]),
                     subject=str(meta.get("subject_name") or ""),
                     summary=it["summary"],
-                    source="Cricinfo RSS",
+                    source=outlet_name,
                     ref_id=f"rss_{it['slug']}",
                 )
             processed += 1
