@@ -586,19 +586,29 @@ def run_reels_group(
             return 0
         try:
             usage, total = get_quota_status()
-            print(f"[watch_ig] Dynamic IG quota before Reels: {usage}/{total} | caps={cap['counts']}")
-            if usage >= BREAKING_NEWS_RESERVE_THRESHOLD or usage >= total:
+            remaining = max(0, total - usage)
+            reserve_slots = min(20, max(5, int(total * 0.2))) if total > 0 else 0
+            reel_stop_at = max(0, total - reserve_slots)
+            print(f"[watch_ig] Dynamic IG quota before Reels: {usage}/{total} (remaining={remaining}, reserve={reserve_slots}) | caps={cap['counts']}")
+            if remaining <= 0 or usage >= total:
+                print(f"[watch_ig] QUOTA_EXHAUSTED ({usage}/{total}); stopping Reels cleanly.")
+                append_publish_log({
+                    "shortcode": None, "type": "reel", "media_kind": "reel", "importance_score": None,
+                    "media_id": None, "status": "SKIPPED_QUOTA_EXHAUSTED", "quota": f"{usage}/{total}",
+                })
+                return 0
+            if usage >= reel_stop_at:
                 print(
                     f"[watch_ig] SKIPPED_QUOTA_RESERVED_FOR_POSTS "
-                    f"(quota_usage={usage}/{total}, threshold={BREAKING_NEWS_RESERVE_THRESHOLD})"
+                    f"(quota_usage={usage}/{total}, stop_at={reel_stop_at})"
                 )
                 append_publish_log({
                     "shortcode": None, "type": "reel", "media_kind": "reel", "importance_score": None,
                     "media_id": None, "status": "SKIPPED_QUOTA_RESERVED_FOR_POSTS", "quota": f"{usage}/{total}",
                 })
                 return 0
-            if usage >= 60 and effective_max_reels > 1:
-                print(f"[watch_ig] Quota at {usage}/{total} (>=60); throttling max_reels to 1.")
+            if remaining <= max(10, int(total * 0.4)) and effective_max_reels > 1:
+                print(f"[watch_ig] Quota remaining={remaining}/{total}; throttling max_reels to 1.")
                 effective_max_reels = 1
         except Exception as exc:
             print(f"[watch_ig] WARN: Quota check failed ({redact_secrets(exc, max_len=180)})", file=sys.stderr)

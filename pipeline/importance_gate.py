@@ -1,15 +1,15 @@
 """Editorial importance gate and rolling 24h publish cap / spacing enforcement.
 
 Reads editable entity lists from config/priority_entities.json and enforces a
-Reels-forward, low-post-volume strategy via env-configurable defaults:
-  - MAX_DAILY_POSTS=2         (editorial/news posts per rolling 24h)
-  - MAX_DAILY_REELS=4         (cricket Reels per rolling 24h — hard ceiling, not target)
-  - MAX_DAILY_TOTAL=6         (combined normal cap per rolling 24h)
-  - MAX_BREAKING_BONUS=1      (hard ceiling 7, unlocked ONLY when importance_score >= 9)
-  - MIN_POST_GAP_MINS=240     (between static posts)
-  - MIN_REEL_GAP_MINS=150     (between Reels)
-  - MIN_GLOBAL_GAP_MINS=90    (between any two live publishes)
-  - MIN_BREAKING_GAP_MINS=60  (when importance_score >= 9)
+balanced high-quality volume strategy via env-configurable defaults:
+  - MAX_DAILY_POSTS=10        (editorial/news posts per rolling 24h)
+  - MAX_DAILY_REELS=10        (cricket Reels per rolling 24h — hard ceiling, not target)
+  - MAX_DAILY_TOTAL=20        (combined normal cap per rolling 24h)
+  - MAX_BREAKING_BONUS=2      (hard ceiling 22, unlocked ONLY when importance_score >= 9)
+  - MIN_POST_GAP_MINS=75      (between static posts)
+  - MIN_REEL_GAP_MINS=75      (between Reels)
+  - MIN_GLOBAL_GAP_MINS=45    (between any two live publishes)
+  - MIN_BREAKING_GAP_MINS=30  (when importance_score >= 9)
   - MIN_IMPORTANCE_SCORE=7
 
 Fails closed on Gemini errors or timeouts — never publishes unverified filler.
@@ -51,14 +51,14 @@ def _env_int(name: str, default: int) -> int:
 
 def get_cap_config() -> dict[str, int]:
     return {
-        "max_daily_posts": _env_int("MAX_DAILY_POSTS", 2),
-        "max_daily_reels": _env_int("MAX_DAILY_REELS", 4),
-        "max_daily_total": _env_int("MAX_DAILY_TOTAL", 6),
-        "max_breaking_bonus": _env_int("MAX_BREAKING_BONUS", 1),
-        "min_post_gap_mins": _env_int("MIN_POST_GAP_MINS", 240),
-        "min_reel_gap_mins": _env_int("MIN_REEL_GAP_MINS", 150),
-        "min_global_gap_mins": _env_int("MIN_GLOBAL_GAP_MINS", 90),
-        "min_breaking_gap_mins": _env_int("MIN_BREAKING_GAP_MINS", 60),
+        "max_daily_posts": _env_int("MAX_DAILY_POSTS", 10),
+        "max_daily_reels": _env_int("MAX_DAILY_REELS", 10),
+        "max_daily_total": _env_int("MAX_DAILY_TOTAL", 20),
+        "max_breaking_bonus": _env_int("MAX_BREAKING_BONUS", 2),
+        "min_post_gap_mins": _env_int("MIN_POST_GAP_MINS", 75),
+        "min_reel_gap_mins": _env_int("MIN_REEL_GAP_MINS", 75),
+        "min_global_gap_mins": _env_int("MIN_GLOBAL_GAP_MINS", 45),
+        "min_breaking_gap_mins": _env_int("MIN_BREAKING_GAP_MINS", 30),
         "min_importance_score": _env_int("MIN_IMPORTANCE_SCORE", 7),
     }
 
