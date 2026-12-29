@@ -498,7 +498,7 @@ def fetch_apify_laptime(
             "onlyNew": only_new_eff,
         }
     else:
-        only_new_eff = True if only_new is None else bool(only_new)
+        only_new_eff = False if only_new is None else bool(only_new)
         newer_than = "6 hours"
         actor_input = {
             "username": handles,

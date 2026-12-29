@@ -47,6 +47,7 @@ try:
     from pipeline.dedup import (
         append_publish_log,
         check_duplicate_and_promo,
+        is_throwback_or_old_news,
         load_used_urls,
         pipeline_lock,
         save_used_story,
@@ -61,6 +62,7 @@ except ImportError:
     from dedup import (
         append_publish_log,
         check_duplicate_and_promo,
+        is_throwback_or_old_news,
         load_used_urls,
         pipeline_lock,
         save_used_story,
@@ -183,6 +185,12 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
         processed = 0
         for it in fresh:
             story_text = f"Headline: {it['title']}\nSummary: {it['summary']}"
+            tb_hit, tb_reason = is_throwback_or_old_news(it["summary"], it["title"])
+            if tb_hit:
+                print(f"[watch_web_news] SKIP_OLD_THROWBACK: {it['title']} ({tb_reason})")
+                save_used_url(it["url"], {"title": it["title"], "status": "skipped_old_throwback", "reason": tb_reason})
+                continue
+
             cooldown = check_subject_story_cooldown(headline=it["title"], text=it["summary"])
             if cooldown["skip"]:
                 print(f"[watch_web_news] SKIP COOLDOWN: {it['title']} ({cooldown['reason']})")

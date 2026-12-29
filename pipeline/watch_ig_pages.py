@@ -51,6 +51,7 @@ try:
         check_duplicate_and_promo,
         evaluate_reel_with_vision,
         is_cricket_reel,
+        is_throwback_or_old_news,
         load_used_ig_posts,
         pipeline_lock,
         save_used_ig_post,
@@ -73,6 +74,7 @@ except ImportError:
         check_duplicate_and_promo,
         evaluate_reel_with_vision,
         is_cricket_reel,
+        is_throwback_or_old_news,
         load_used_ig_posts,
         pipeline_lock,
         save_used_ig_post,
@@ -317,6 +319,12 @@ def run_posts_group(
             save_used_ig_post(sc, {"type": "post", "owner": credit, "publish_status": "skipped_promo", "url": ig_url})
             continue
 
+        tb_hit, tb_reason = is_throwback_or_old_news(it.get("caption", ""))
+        if tb_hit:
+            print(f"[watch_ig] SKIP_OLD_THROWBACK: {sc} ({credit}) — {tb_reason}")
+            save_used_ig_post(sc, {"type": "post", "owner": credit, "publish_status": "skipped_old_throwback", "url": ig_url, "reason": tb_reason})
+            continue
+
         # Early cooldown check BEFORE make_post.py
         early_cd = check_subject_story_cooldown(headline="", text=it["caption"])
         if early_cd["skip"]:
@@ -428,7 +436,11 @@ def run_posts_group(
         )
         pub_status = "rendered_only"
         media_id = None
-        if post_cd["skip"]:
+        ocr_tb_hit, ocr_tb_reason = is_throwback_or_old_news(it.get("caption", ""), str(meta.get("extracted_image_text") or ""))
+        if ocr_tb_hit:
+            pub_status = "skipped_old_throwback"
+            print(f"[watch_ig] SKIP_OLD_THROWBACK (post-OCR): {sc} — {ocr_tb_reason}")
+        elif post_cd["skip"]:
             pub_status = "skipped_cooldown"
             print(f"[watch_ig] SKIP COOLDOWN (post-LLM): {sc} — {post_cd['reason']}")
         elif dedup_res["skip_promo"]:
@@ -511,11 +523,24 @@ PRIORITY_REEL_BROADCASTERS = {
     "bbl",
     "icc",
 }
-REEL_BATCH_SIZE = 5
+REEL_BATCH_SIZE = 6
+
+REEL_CATEGORY_MULT = {
+    "match_highlight": 1.45,
+    "milestone_stat": 1.15,
+    "player_moment": 1.10,
+    "press_conference": 0.70,
+}
+
+MATCH_ACTION_KEYWORDS = (
+    "wicket", "six", "four", "yorker", "catch", "bowled", "run out",
+    "stumped", "hat-trick", "fifty", "hundred", "century", "finish",
+    "thriller", "highlights", "stunner",
+)
 
 
 def _select_reel_batch(handles: list[str], *, batch_size: int = REEL_BATCH_SIZE) -> tuple[list[str], int]:
-    """Rotate reels handles in balanced batches: 2 broadcasters + 3 boards/leagues.
+    """Rotate reels handles in balanced batches: 3 broadcasters + 3 boards/leagues.
 
     Persists cursor in output/reel_candidates.json (already synced by state_sync.py)
     so Apify usage stays controlled while covering all accounts over successive ticks.
@@ -534,7 +559,7 @@ def _select_reel_batch(handles: list[str], *, batch_size: int = REEL_BATCH_SIZE)
         except Exception:
             prev_idx = 0
 
-    n_b = min(2, len(broadcasters))
+    n_b = min(3, len(broadcasters))
     n_o = max(0, batch_size - n_b)
     chosen: list[str] = []
     if broadcasters:
@@ -557,13 +582,19 @@ def compute_reel_rank_score(
     owner: str,
     highlight_score: float,
     is_highlight_or_moment: bool,
+    reel_category: str = "",
+    caption: str = "",
 ) -> float:
-    """Boost cricket highlights/moments and priority broadcasters over generic promos."""
+    """Rank match highlights & action clips above press conferences and talking heads."""
     owner_clean = (owner or "").lstrip("@").strip().lower()
     broadcaster_mult = 1.25 if owner_clean in PRIORITY_REEL_BROADCASTERS else 1.0
     hl_mult = 1.15 if is_highlight_or_moment else 0.85
+    cat_mult = REEL_CATEGORY_MULT.get(str(reel_category or "").strip().lower(), 1.0)
+    cap_low = (caption or "").lower()
+    action_hits = sum(1 for kw in MATCH_ACTION_KEYWORDS if re.search(rf"\b{re.escape(kw)}\b", cap_low))
+    action_mult = min(1.30, 1.0 + (0.08 * action_hits))
     score_mult = 1.0 + (0.8 * max(0.0, min(1.0, float(highlight_score))))
-    return round(float(adj_velocity) * score_mult * broadcaster_mult * hl_mult, 2)
+    return round(float(adj_velocity) * score_mult * broadcaster_mult * hl_mult * cat_mult * action_mult, 2)
 
 
 def run_reels_group(
@@ -641,6 +672,12 @@ def run_reels_group(
             continue
         if it.get("isPaidPartnership") or it.get("sponsored"):
             continue
+        tb_hit, tb_reason = is_throwback_or_old_news(it.get("caption", ""))
+        if tb_hit:
+            print(f"[watch_ig] SKIP_OLD_THROWBACK (reel): {sc} (@{it.get('ownerUsername')}) — {tb_reason}")
+            if not dry_run:
+                save_used_ig_post(sc, {"type": "reel", "group": "reels", "owner": f"@{it.get('ownerUsername') or 'instagram'}", "publish_status": "skipped_old_throwback", "url": it.get("url") or f"https://www.instagram.com/reel/{sc}/", "reason": tb_reason})
+            continue
 
         dt = parse_timestamp(it.get("timestamp"))
         if dt is None:
@@ -674,6 +711,8 @@ def run_reels_group(
             owner=str(it.get("ownerUsername") or ""),
             highlight_score=hl_score,
             is_highlight_or_moment=is_hl,
+            reel_category=str(verdict.get("reel_category") or ""),
+            caption=str(it.get("caption") or ""),
         )
 
         candidates.append({

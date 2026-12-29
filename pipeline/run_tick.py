@@ -39,10 +39,10 @@ META_PATH = OUTPUT_DIR / "last_tick_meta.json"
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
 
 MAX_POSTS_PER_TICK = 3
-MAX_REELS_PER_TICK = 3
+MAX_REELS_PER_TICK = 4
 NIGHT_MIN_GAP_MINS = 55
 OFFICIAL_MIN_GAP_MINS = 115
-REELS_MIN_GAP_MINS = 55
+REELS_MIN_GAP_MINS = 30
 TRENDING_MIN_GAP_MINS = 175
 
 try:
@@ -122,7 +122,7 @@ def compute_due_lanes(
         if gap is None or gap >= OFFICIAL_MIN_GAP_MINS:
             lanes.append({"name": "official", "max_age_hours": 4, "meta_key": "last_official_utc"})
 
-    # Reels: 08:00–23:59 IST (every ~1h -> >= 55 min)
+    # Reels: 08:00–23:59 IST (every ~30 min)
     if 8 <= hour <= 23:
         gap = _mins_since(meta, "last_reels_utc", now_utc)
         if gap is None or gap >= REELS_MIN_GAP_MINS:

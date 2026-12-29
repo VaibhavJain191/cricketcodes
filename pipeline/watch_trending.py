@@ -45,6 +45,7 @@ load_dotenv(ROOT_DIR / ".env")
 try:
     from pipeline.dedup import (
         append_publish_log,
+        is_throwback_or_old_news,
         load_used_ig_posts,
         load_used_urls,
         pipeline_lock,
@@ -72,6 +73,7 @@ try:
 except ImportError:
     from dedup import (
         append_publish_log,
+        is_throwback_or_old_news,
         load_used_ig_posts,
         load_used_urls,
         pipeline_lock,
@@ -543,6 +545,13 @@ def run_cycle(*, max_age_hours: int, max_items: int, publish: bool, dry_run: boo
         for cand in candidates:
             if processed >= max_items:
                 break
+
+            tb_hit, tb_reason = is_throwback_or_old_news(cand["text"], cand["title"])
+            if tb_hit:
+                print(f"[watch_trending] SKIP_OLD_THROWBACK: {cand['url']} ({tb_reason})")
+                if not dry_run:
+                    _mark_candidate_seen(cand, "skipped_old_throwback", tb_reason)
+                continue
 
             # Pre-LLM cooldown check
             pre_cd = check_subject_story_cooldown(headline=cand["title"], text=cand["text"])

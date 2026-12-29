@@ -56,6 +56,56 @@ NON_CRICKET_KEYWORDS = (
     "promo code", "download app", "use code",
 )
 
+_THROWBACK_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("on this day", r"\bon this day\b"),
+    ("otd", r"\botd\b"),
+    ("#otd", r"#otd\b"),
+    ("throwback", r"\bthrowback\b"),
+    ("#tbt", r"#tbt\b"),
+    ("#throwback", r"#throwback\b"),
+    ("flashback", r"\bflashback\b"),
+    ("this_day_in_year", r"\bthis day in (?:19|20)\d{2}\b"),
+    ("from the archives", r"\bfrom the archives\b"),
+    ("memory lane", r"\bmemory lane\b"),
+    ("rewind", r"\brewind\b"),
+    ("on this date", r"\bon this date\b"),
+    ("born on this day", r"\bborn on this day\b"),
+    ("anniversary of", r"\banniversary of\b"),
+    ("nostalgia", r"\bnostalgia\b"),
+    ("vintage clash", r"\bvintage clash\b"),
+    ("classic flashback", r"\bclassic flashback\b"),
+    ("back_in_old_year", r"\bback in (?:19\d{2}|20[01]\d|202[0-4])\b"),
+)
+
+_CURRENT_NEWS_CUES = (
+    "breaks", "broke", "first since", "eclipses", "surpasses", "today", "live",
+    "squad", "announced", "announces", "ruled out", "injured", "beats", "defeats",
+    "wins", "won", "2026", "2027", "held since",
+)
+
+_HISTORICAL_YEAR_RE = re.compile(r"\b(?:19\d{2}|20(?:0\d|1\d|2[0-4]))\b")
+_YEARS_AGO_RE = re.compile(r"\b\d+\s+years?\s+ago\b")
+
+
+def is_throwback_or_old_news(text: str, title: str = "") -> tuple[bool, str]:
+    """Reject archival/nostalgic/throwback posts while allowing live records referencing old years."""
+    blob = f"{title or ''}\n{text or ''}".lower()
+    if not blob.strip():
+        return False, ""
+
+    for label, pattern in _THROWBACK_PATTERNS:
+        if re.search(pattern, blob, flags=re.IGNORECASE):
+            return True, f"throwback_marker:{label}"
+
+    has_old_year = bool(_HISTORICAL_YEAR_RE.search(blob))
+    has_years_ago = bool(_YEARS_AGO_RE.search(blob))
+    if has_old_year and has_years_ago:
+        if not any(cue in blob for cue in _CURRENT_NEWS_CUES):
+            return True, "historical_year_and_years_ago"
+
+    return False, ""
+
+
 CRICKET_KEYWORDS = (
     "cricket", "ipl", "bbl", "wtc", "odi", "t20", "test match", "test series",
     "wicket", "century", "hundred", "sixes", "bowler", "batter", "batsman",
