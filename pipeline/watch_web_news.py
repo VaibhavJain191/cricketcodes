@@ -340,7 +340,7 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
 def main() -> int:
     parser = argparse.ArgumentParser(description="Poll ESPNcricinfo RSS for breaking cricket news.")
     parser.add_argument("--once", action="store_true", help="Run a single poll and exit.")
-    parser.add_argument("--max-age-hours", type=int, default=2, help="Only consider items newer than N hours.")
+    parser.add_argument("--max-age-hours", type=int, default=4, help="Only consider items newer than N hours.")
     parser.add_argument("--max-items", type=int, default=None, help="Optional cap on items processed.")
     parser.add_argument("--publish", action="store_true", help="Auto-publish via pipeline/publish_ig.py.")
     parser.add_argument("--dry-run", action="store_true", help="Fetch and print candidates without rendering/publishing.")

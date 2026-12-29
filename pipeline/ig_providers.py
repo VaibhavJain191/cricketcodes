@@ -487,21 +487,25 @@ def fetch_apify_laptime(
         raise ProviderUnavailableError("APIFY_API_TOKEN not set")
 
     if lane == "reels":
+        only_new_eff = False if only_new is None else bool(only_new)
+        newer_than = "4 hours"
         actor_input: dict[str, Any] = {
             "username": handles,
             "resultsLimit": 6,
             "skipPinnedPosts": True,
             "postTypes": ["video"],
-            "onlyPostsNewerThan": "4 hours",
-            "onlyNew": False if only_new is None else bool(only_new),
+            "onlyPostsNewerThan": newer_than,
+            "onlyNew": only_new_eff,
         }
     else:
+        only_new_eff = True if only_new is None else bool(only_new)
+        newer_than = "6 hours"
         actor_input = {
             "username": handles,
             "resultsLimit": 10,
             "skipPinnedPosts": True,
-            "onlyPostsNewerThan": "6 hours",
-            "onlyNew": True if only_new is None else bool(only_new),
+            "onlyPostsNewerThan": newer_than,
+            "onlyNew": only_new_eff,
             "monitorName": f"cricketcodes-{group}",
         }
 
@@ -538,8 +542,19 @@ def fetch_apify_laptime(
             status = str(run_data.get("status") or "").upper()
             dataset_id = run_data.get("defaultDatasetId") or dataset_id
 
+    status_msg = redact_secrets(str(run_data.get("statusMessage") or ""), max_len=140)
+    exit_code = run_data.get("exitCode")
+    charged_counts = run_data.get("chargedEventCounts") or {}
+
     if status != "SUCCEEDED":
-        raise ProviderUnavailableError(f"apify_laptime run {run_id} ended with status={status}")
+        err_detail = (
+            f"apify_laptime run {run_id} ended with status={status} "
+            f"exit_code={exit_code} status_msg={status_msg or 'none'}"
+        )
+        msg_low = status_msg.lower()
+        if any(k in msg_low for k in ("credit", "quota", "limit", "usage", "payment", "exceeded", "billing")):
+            raise ProviderQuotaError(err_detail)
+        raise ProviderUnavailableError(err_detail)
 
     usage_usd = float(run_data.get("usageTotalUsd") or 0.0)
     ds_items: list[dict[str, Any]] = []
@@ -552,8 +567,37 @@ def fetch_apify_laptime(
         )
         if ds_resp.ok:
             ds_items = _extract_list(ds_resp.json())
+        else:
+            print(
+                f"[apify_laptime] WARN: dataset fetch HTTP {ds_resp.status_code} for run={run_id}: "
+                f"{redact_secrets(ds_resp.text, max_len=140)}",
+                file=sys.stderr,
+                flush=True,
+            )
 
-    normalized = [normalize_item("apify_laptime", r) for r in ds_items]
+    normalized_raw = [normalize_item("apify_laptime", r) for r in ds_items]
+    normalized = _filter_and_sort_items(normalized_raw, skip_pinned=True)
+    pinned_dropped = len(normalized_raw) - len(normalized)
+    if len(normalized) == 0:
+        if len(ds_items) > 0 and pinned_dropped == len(ds_items):
+            empty_reason = "all_items_were_pinned"
+        elif only_new_eff:
+            empty_reason = "only_new_monitor_returned_0"
+        else:
+            empty_reason = "actor_returned_0_raw_items"
+    else:
+        empty_reason = ""
+
+    print(
+        f"[apify_laptime] run={run_id} status={status} exit_code={exit_code} "
+        f"raw={len(ds_items)} kept={len(normalized)} pinned_dropped={pinned_dropped} "
+        f"only_new={only_new_eff} newer_than='{newer_than}' "
+        f"charged={charged_counts} usageTotalUsd=${usage_usd:.6f}"
+        + (f" status_msg={status_msg}" if status_msg else "")
+        + (f" empty_reason={empty_reason}" if empty_reason else ""),
+        flush=True,
+    )
+
     estimated_event_usd = round(len(normalized) * 0.00015, 6)
     record_usage(
         "apify_laptime",
@@ -561,19 +605,25 @@ def fetch_apify_laptime(
         usd=usage_usd if usage_usd > 0 else estimated_event_usd,
         note=(
             f"run={run_id} lane={lane} group={group} status={status} "
-            f"usageTotalUsd={usage_usd:.6f} est_event_usd={estimated_event_usd:.6f}"
+            f"only_new={only_new_eff} raw={len(ds_items)} kept={len(normalized)} "
+            f"usageTotalUsd={usage_usd:.6f}"
         ),
     )
     billing = {
         "run_id": run_id,
         "status": status,
+        "status_message": status_msg,
+        "exit_code": exit_code,
         "usage_total_usd": usage_usd,
         "estimated_event_usd": estimated_event_usd,
-        "charged_event_counts": run_data.get("chargedEventCounts") or {},
+        "charged_event_counts": charged_counts,
+        "raw_count": len(ds_items),
+        "pinned_dropped": pinned_dropped,
         "item_count": len(normalized),
+        "empty_reason": empty_reason,
+        "only_new": only_new_eff,
         "input": actor_input,
     }
-    normalized = _filter_and_sort_items(normalized, skip_pinned=True)
     if return_billing:
         return normalized, billing
     return normalized
@@ -1233,9 +1283,27 @@ def fetch_with_failover(
     """Fetch normalized items across the split-lane failover chain.
 
     Returns (items, winning_provider_name).
+
+    Empty-result safeguard:
+      When a provider returns 0 items across >=2 handles, treat it as a soft miss
+      (if IG_FAILOVER_ON_EMPTY=true, default) and try up to
+      IG_EMPTY_FALLBACK_MAX_PROVIDERS (default 2) additional providers instead of
+      stopping immediately or burning all 10 quotas on a quiet window.
     """
     order = [forced_provider] if forced_provider else get_provider_order(lane)
     errors: list[str] = []
+    failover_on_empty = (os.getenv("IG_FAILOVER_ON_EMPTY", "true").strip().lower() not in {"0", "false", "no", "off"})
+    retry_apify_no_only_new = (
+        os.getenv("IG_APIFY_RETRY_WITHOUT_ONLY_NEW", "true").strip().lower()
+        not in {"0", "false", "no", "off"}
+    )
+    try:
+        max_empty_fallbacks = max(0, int(os.getenv("IG_EMPTY_FALLBACK_MAX_PROVIDERS", "2")))
+    except ValueError:
+        max_empty_fallbacks = 2
+
+    empty_attempts = 0
+    last_empty_provider = ""
 
     for name in order:
         fn = ADAPTERS.get(name)
@@ -1244,14 +1312,63 @@ def fetch_with_failover(
             continue
         try:
             print(f"[ig_providers] Trying '{name}' (lane={lane}, group={group}, handles={handles})...", flush=True)
+            empty_reason = ""
             if name == "apify_laptime":
-                items = fn(handles, lane=lane, group=group, only_new=only_new)
+                res = fn(handles, lane=lane, group=group, only_new=only_new, return_billing=True)
+                if isinstance(res, tuple):
+                    items, billing = res
+                    empty_reason = str(billing.get("empty_reason") or "")
+                else:
+                    items = res
+                    billing = {}
+                # Single sanity check if persistent onlyNew monitor returned 0 across >=2 handles
+                if (
+                    len(items) == 0
+                    and retry_apify_no_only_new
+                    and lane == "posts"
+                    and len(handles) >= 2
+                    and billing.get("only_new") is True
+                ):
+                    print(
+                        f"[ig_providers] Sanity check: 'apify_laptime' returned 0 with onlyNew=True "
+                        f"({empty_reason or 'empty'}); retrying once with only_new=False...",
+                        flush=True,
+                    )
+                    res2 = fn(handles, lane=lane, group=group, only_new=False, return_billing=True)
+                    if isinstance(res2, tuple):
+                        items, billing2 = res2
+                        empty_reason = str(billing2.get("empty_reason") or empty_reason)
+                    else:
+                        items = res2
             elif name == "brightdata":
                 items = fn(handles, lane=lane, exclude_urls=exclude_urls)
             else:
                 items = fn(handles, lane=lane)
             items = _filter_and_sort_items(items, skip_pinned=True)
-            print(f"[ig_providers] Success with '{name}' -> {len(items)} item(s)", flush=True)
+            if len(items) > 0:
+                print(f"[ig_providers] Success with '{name}' -> {len(items)} item(s)", flush=True)
+                return items, name
+
+            # 0 items returned
+            if failover_on_empty and not forced_provider and len(handles) >= 2:
+                empty_attempts += 1
+                last_empty_provider = name
+                reason_tag = empty_reason or "returned_0_items"
+                print(
+                    f"[ig_providers] SOFT MISS '{name}' -> 0 item(s) across {len(handles)} handles "
+                    f"({reason_tag}); empty_attempt={empty_attempts}/{max_empty_fallbacks + 1}",
+                    flush=True,
+                )
+                if empty_attempts <= max_empty_fallbacks:
+                    continue
+                print(
+                    f"[ig_providers] Reached IG_EMPTY_FALLBACK_MAX_PROVIDERS={max_empty_fallbacks}; "
+                    f"accepting 0 items cleanly (last='{name}').",
+                    flush=True,
+                )
+                return [], name
+
+            print(f"[ig_providers] Success with '{name}' -> 0 item(s)", flush=True)
             return items, name
         except ProviderQuotaError as exc:
             safe_exc = redact_secrets(exc, max_len=180)
@@ -1265,5 +1382,13 @@ def fetch_with_failover(
             safe_exc = redact_secrets(exc, max_len=180)
             print(f"[ig_providers] ERROR '{name}': {safe_exc}", file=sys.stderr, flush=True)
             errors.append(f"{name}: {safe_exc}")
+
+    if last_empty_provider:
+        print(
+            f"[ig_providers] No fallback yielded items after soft miss on '{last_empty_provider}'; "
+            f"returning 0 items cleanly.",
+            flush=True,
+        )
+        return [], last_empty_provider
 
     raise RuntimeError(f"All {lane} providers failed: {' | '.join(errors)}")

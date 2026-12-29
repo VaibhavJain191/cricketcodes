@@ -599,17 +599,11 @@ def run_cycle(*, max_age_hours: int, max_items: int, publish: bool, dry_run: boo
                 continue
 
             if publish:
-                cap = check_daily_publish_caps("post", importance_score=imp_score)
-                if not cap["allowed"]:
-                    if cap["action"] == "defer":
-                        print(f"[watch_trending] DEFER (spacing): {cand['id']} — {cap['reason']} (leaving unseen for later tick)")
-                        continue
-                    print(f"[watch_trending] CAP REACHED: {cap['reason']} — stopping cleanly.")
-                    break
                 try:
                     usage, total = get_quota_status()
-                    print(f"[watch_trending] Dynamic IG quota: {usage}/{total} | caps={cap['counts']}")
-                    if usage >= total:
+                    remaining = max(0, total - usage)
+                    print(f"[watch_trending] Dynamic IG quota: {usage}/{total} (remaining={remaining})")
+                    if remaining <= 0 or usage >= total:
                         print("[watch_trending] Quota exhausted; stopping cleanly.")
                         break
                 except Exception as exc:

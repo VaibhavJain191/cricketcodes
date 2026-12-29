@@ -1,18 +1,18 @@
 """Editorial importance gate and rolling 24h publish cap / spacing enforcement.
 
-Reads editable entity lists from config/priority_entities.json and enforces a
-balanced high-quality volume strategy via env-configurable defaults:
-  - MAX_DAILY_POSTS=10        (editorial/news posts per rolling 24h)
-  - MAX_DAILY_REELS=10        (cricket Reels per rolling 24h — hard ceiling, not target)
-  - MAX_DAILY_TOTAL=20        (combined normal cap per rolling 24h)
-  - MAX_BREAKING_BONUS=2      (hard ceiling 22, unlocked ONLY when importance_score >= 9)
-  - MIN_POST_GAP_MINS=75      (between static posts)
-  - MIN_REEL_GAP_MINS=75      (between Reels)
-  - MIN_GLOBAL_GAP_MINS=45    (between any two live publishes)
-  - MIN_BREAKING_GAP_MINS=30  (when importance_score >= 9)
-  - MIN_IMPORTANCE_SCORE=7
-
-Fails closed on Gemini errors or timeouts — never publishes unverified filler.
+Reads editable entity lists from config/priority_entities.json.
+Defaults to uncapped API-quota-only live-match throughput via env switches:
+  - ENFORCE_DAILY_CAPS=false       (false = governed only by live IG content_publishing_limit)
+  - ENFORCE_IMPORTANCE_GATE=false  (false = never block/skip stories on importance score or LLM errors)
+  - MAX_DAILY_POSTS=0              (0 = unlimited)
+  - MAX_DAILY_REELS=0              (0 = unlimited)
+  - MAX_DAILY_TOTAL=0              (0 = unlimited)
+  - MAX_BREAKING_BONUS=2           (used only when ENFORCE_DAILY_CAPS=true and caps > 0)
+  - MIN_POST_GAP_MINS=0
+  - MIN_REEL_GAP_MINS=0
+  - MIN_GLOBAL_GAP_MINS=0
+  - MIN_BREAKING_GAP_MINS=0
+  - MIN_IMPORTANCE_SCORE=7         (used only when ENFORCE_IMPORTANCE_GATE=true)
 """
 
 from __future__ import annotations
@@ -49,16 +49,25 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-def get_cap_config() -> dict[str, int]:
+def _env_bool(name: str, default: bool) -> bool:
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
+def get_cap_config() -> dict[str, Any]:
     return {
-        "max_daily_posts": _env_int("MAX_DAILY_POSTS", 10),
-        "max_daily_reels": _env_int("MAX_DAILY_REELS", 10),
-        "max_daily_total": _env_int("MAX_DAILY_TOTAL", 20),
+        "enforce_daily_caps": _env_bool("ENFORCE_DAILY_CAPS", False),
+        "enforce_importance_gate": _env_bool("ENFORCE_IMPORTANCE_GATE", False),
+        "max_daily_posts": _env_int("MAX_DAILY_POSTS", 0),
+        "max_daily_reels": _env_int("MAX_DAILY_REELS", 0),
+        "max_daily_total": _env_int("MAX_DAILY_TOTAL", 0),
         "max_breaking_bonus": _env_int("MAX_BREAKING_BONUS", 2),
-        "min_post_gap_mins": _env_int("MIN_POST_GAP_MINS", 75),
-        "min_reel_gap_mins": _env_int("MIN_REEL_GAP_MINS", 75),
-        "min_global_gap_mins": _env_int("MIN_GLOBAL_GAP_MINS", 45),
-        "min_breaking_gap_mins": _env_int("MIN_BREAKING_GAP_MINS", 30),
+        "min_post_gap_mins": _env_int("MIN_POST_GAP_MINS", 0),
+        "min_reel_gap_mins": _env_int("MIN_REEL_GAP_MINS", 0),
+        "min_global_gap_mins": _env_int("MIN_GLOBAL_GAP_MINS", 0),
+        "min_breaking_gap_mins": _env_int("MIN_BREAKING_GAP_MINS", 0),
         "min_importance_score": _env_int("MIN_IMPORTANCE_SCORE", 7),
     }
 
@@ -165,11 +174,34 @@ def score_post_importance(
     source: str = "",
     text: str = "",
 ) -> dict[str, Any]:
-    """Score an editorial post candidate 0–10. Fails closed on Gemini error/timeout."""
+    """Score an editorial post candidate 0–10.
+
+    When ENFORCE_IMPORTANCE_GATE=false (default), computes a fast best-effort
+    heuristic entity score without calling blocking LLM gates and always allows.
+    """
     caps = get_cap_config()
     min_score = caps["min_importance_score"]
     combined = f"{headline}\n{summary}\n{text}".strip()
     entities = match_priority_entities(combined)
+
+    if not caps["enforce_importance_gate"]:
+        if entities["players"] and (entities["boards"] or entities["events"]):
+            h_score = 9
+        elif entities["players"] or entities["boards"] or entities["events"]:
+            h_score = 8
+        elif entities["has_tier1_entity"]:
+            h_score = 7
+        else:
+            h_score = 5
+        return {
+            "score": h_score,
+            "pass": True,
+            "tier": "breaking" if h_score >= 9 else "uncapped_pass",
+            "is_breaking_bonus": h_score >= 9,
+            "min_gap_mins": 0,
+            "matched_entities": entities,
+            "reason": "importance_gate_disabled(heuristic_only)",
+        }
 
     # Fast local reject for obvious low-value spam/filler with no news angle
     if entities["low_value_hits"]:
@@ -284,9 +316,19 @@ def check_daily_publish_caps(
       - action='cap_reached' : rolling 24h hard ceiling reached.
     """
     cfg = get_cap_config()
+    kind = "reel" if media_kind == "reel" else "post"
+    zero_counts = {"posts_24h": 0, "reels_24h": 0, "total_24h": 0}
+    if not cfg["enforce_daily_caps"]:
+        return {
+            "allowed": True,
+            "action": "allow",
+            "reason": "caps_disabled(ENFORCE_DAILY_CAPS=false)",
+            "counts": zero_counts,
+            "wait_mins": 0.0,
+        }
+
     now = now_utc or datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=24)
-    kind = "reel" if media_kind == "reel" else "post"
     is_breaking = kind == "post" and importance_score >= 9
 
     posts_24h = 0
@@ -327,12 +369,12 @@ def check_daily_publish_caps(
     total_24h = posts_24h + reels_24h
     counts = {"posts_24h": posts_24h, "reels_24h": reels_24h, "total_24h": total_24h}
 
-    # 1. Rolling 24h caps (breaking bonus +1 allowed ONLY when importance_score >= 9)
-    max_total = cfg["max_daily_total"] + (cfg["max_breaking_bonus"] if is_breaking else 0)
-    max_posts = cfg["max_daily_posts"] + (cfg["max_breaking_bonus"] if is_breaking else 0)
-    max_reels = cfg["max_daily_reels"]
+    # 1. Rolling 24h caps (0 = unlimited; breaking bonus applies only when cap > 0 and score >= 9)
+    max_total = (cfg["max_daily_total"] + (cfg["max_breaking_bonus"] if is_breaking else 0)) if cfg["max_daily_total"] > 0 else 0
+    max_posts = (cfg["max_daily_posts"] + (cfg["max_breaking_bonus"] if is_breaking else 0)) if cfg["max_daily_posts"] > 0 else 0
+    max_reels = cfg["max_daily_reels"] if cfg["max_daily_reels"] > 0 else 0
 
-    if kind == "post" and posts_24h >= max_posts:
+    if kind == "post" and max_posts > 0 and posts_24h >= max_posts:
         return {
             "allowed": False,
             "action": "cap_reached",
@@ -340,7 +382,7 @@ def check_daily_publish_caps(
             "counts": counts,
             "wait_mins": 0.0,
         }
-    if kind == "reel" and reels_24h >= max_reels:
+    if kind == "reel" and max_reels > 0 and reels_24h >= max_reels:
         return {
             "allowed": False,
             "action": "cap_reached",
@@ -348,7 +390,7 @@ def check_daily_publish_caps(
             "counts": counts,
             "wait_mins": 0.0,
         }
-    if total_24h >= max_total:
+    if max_total > 0 and total_24h >= max_total:
         return {
             "allowed": False,
             "action": "cap_reached",
@@ -357,9 +399,9 @@ def check_daily_publish_caps(
             "wait_mins": 0.0,
         }
 
-    # 2. Spacing timers (action='defer' so eligible items retry on a later tick)
+    # 2. Spacing timers (0 = disabled; action='defer' so eligible items retry on a later tick)
     global_gap = cfg["min_breaking_gap_mins"] if is_breaking else cfg["min_global_gap_mins"]
-    if last_any_dt is not None:
+    if global_gap > 0 and last_any_dt is not None:
         elapsed = (now - last_any_dt).total_seconds() / 60.0
         if elapsed < global_gap:
             wait_m = round(global_gap - elapsed, 1)
@@ -373,18 +415,19 @@ def check_daily_publish_caps(
 
     if kind == "post" and last_post_dt is not None:
         post_gap = cfg["min_breaking_gap_mins"] if is_breaking else cfg["min_post_gap_mins"]
-        elapsed = (now - last_post_dt).total_seconds() / 60.0
-        if elapsed < post_gap:
-            wait_m = round(post_gap - elapsed, 1)
-            return {
-                "allowed": False,
-                "action": "defer",
-                "reason": f"post_gap_active({elapsed:.1f}m<{post_gap}m, wait={wait_m}m)",
-                "counts": counts,
-                "wait_mins": wait_m,
-            }
+        if post_gap > 0:
+            elapsed = (now - last_post_dt).total_seconds() / 60.0
+            if elapsed < post_gap:
+                wait_m = round(post_gap - elapsed, 1)
+                return {
+                    "allowed": False,
+                    "action": "defer",
+                    "reason": f"post_gap_active({elapsed:.1f}m<{post_gap}m, wait={wait_m}m)",
+                    "counts": counts,
+                    "wait_mins": wait_m,
+                }
 
-    if kind == "reel" and last_reel_dt is not None:
+    if kind == "reel" and cfg["min_reel_gap_mins"] > 0 and last_reel_dt is not None:
         reel_gap = cfg["min_reel_gap_mins"]
         elapsed = (now - last_reel_dt).total_seconds() / 60.0
         if elapsed < reel_gap:

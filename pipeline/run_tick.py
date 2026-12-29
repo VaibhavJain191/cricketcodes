@@ -38,7 +38,8 @@ OUTPUT_DIR = ROOT_DIR / "output"
 META_PATH = OUTPUT_DIR / "last_tick_meta.json"
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
 
-MAX_POSTS_PER_TICK = 2
+MAX_POSTS_PER_TICK = 3
+MAX_REELS_PER_TICK = 3
 NIGHT_MIN_GAP_MINS = 55
 OFFICIAL_MIN_GAP_MINS = 115
 REELS_MIN_GAP_MINS = 55
@@ -91,9 +92,9 @@ def compute_due_lanes(
 
     if force_lane:
         if force_lane == "rss":
-            lanes.append({"name": "rss", "max_age_hours": 2, "meta_key": "last_rss_utc"})
+            lanes.append({"name": "rss", "max_age_hours": 4, "meta_key": "last_rss_utc"})
         elif force_lane == "priority":
-            lanes.append({"name": "priority", "max_age_hours": 2, "meta_key": "last_priority_utc"})
+            lanes.append({"name": "priority", "max_age_hours": 4, "meta_key": "last_priority_utc"})
         elif force_lane == "official":
             lanes.append({"name": "official", "max_age_hours": 4, "meta_key": "last_official_utc"})
         elif force_lane == "reels":
@@ -106,14 +107,14 @@ def compute_due_lanes(
 
     # Daytime: 08:00–23:59 IST
     if 8 <= hour <= 23:
-        lanes.append({"name": "rss", "max_age_hours": 2, "meta_key": "last_rss_utc"})
-        lanes.append({"name": "priority", "max_age_hours": 2, "meta_key": "last_priority_utc"})
+        lanes.append({"name": "rss", "max_age_hours": 4, "meta_key": "last_rss_utc"})
+        lanes.append({"name": "priority", "max_age_hours": 4, "meta_key": "last_priority_utc"})
     else:
         # Nighttime: 00:00–07:59 IST (throttle to >= 55 min)
         gap = _mins_since(meta, "last_priority_night_utc", now_utc)
         if gap is None or gap >= NIGHT_MIN_GAP_MINS:
-            lanes.append({"name": "rss", "max_age_hours": 3, "meta_key": "last_priority_night_utc"})
-            lanes.append({"name": "priority", "max_age_hours": 3, "meta_key": "last_priority_night_utc"})
+            lanes.append({"name": "rss", "max_age_hours": 4, "meta_key": "last_priority_night_utc"})
+            lanes.append({"name": "priority", "max_age_hours": 4, "meta_key": "last_priority_night_utc"})
 
     # Official: 08:00–22:00 IST (every ~2h -> >= 115 min)
     if 8 <= hour <= 22:
@@ -167,7 +168,7 @@ def _build_lane_cmd(
             "--reel-window-mins", "180",
             "--reel-min-age-mins", "15",
             "--rank-by", "velocity",
-            "--max-reels", "1",
+            "--max-reels", str(MAX_REELS_PER_TICK),
         ]
     elif name == "trending":
         cmd = [
@@ -238,8 +239,7 @@ def main() -> int:
         return 0
 
     if args.dry_run:
-        post_lanes = [l for l in lanes if l["name"] in {"rss", "priority", "official"}]
-        per_lane_budget = 1 if len(post_lanes) >= 2 else MAX_POSTS_PER_TICK
+        per_lane_budget = MAX_POSTS_PER_TICK
         for lane in lanes:
             cmd = _build_lane_cmd(lane, publish=False, dry_run=True, post_budget=per_lane_budget)
             print(f"  [dry-run] Would run ({lane['name']}): {' '.join(cmd)}")
@@ -249,9 +249,8 @@ def main() -> int:
         if not acquired:
             return 0
 
-        # Allocate max 2 posts across post lanes on a single tick so runs stay well within 10 min
-        post_lanes = [l for l in lanes if l["name"] in {"rss", "priority", "official"}]
-        per_lane_budget = 1 if len(post_lanes) >= 2 else MAX_POSTS_PER_TICK
+        # Allow up to MAX_POSTS_PER_TICK (3) per post lane; live IG quota governs total volume
+        per_lane_budget = MAX_POSTS_PER_TICK
         failures = 0
 
         for lane in lanes:

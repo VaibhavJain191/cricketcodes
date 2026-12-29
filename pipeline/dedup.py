@@ -486,21 +486,27 @@ def evaluate_reel_with_vision(
             )
         if not is_cric:
             return _reject(f"vision_not_cricket:{reason}", category="non_cricket")
-        if not has_context:
-            return _reject(f"insufficient_context:{reason}", category=category)
 
-        # Tier-1 entity check vs verified cricket account high-bar check
+        # Verified cricket accounts: relaxed match-day bar (no Tier-1 / strict context gate)
+        # Non-verified accounts: retain stricter context + Tier-1 bar.
         entity_blob = f"{caption or ''} {' '.join(featured)} {context_summary}"
         ent_match = match_priority_entities(entity_blob)
         verified_acct = is_verified_reel_account(owner_handle)
-        tier1_pass = hl_score >= 0.70 and ent_match["has_tier1_entity"]
-        verified_pass = hl_score >= 0.80 and verified_acct and category == "match_highlight"
-
-        if not (tier1_pass or verified_pass):
-            return _reject(
-                f"below_highlight_bar(score={hl_score:.2f},tier1={ent_match['has_tier1_entity']},verified={verified_acct},cat={category})",
-                category=category,
-            )
+        if verified_acct:
+            if hl_score < 0.45:
+                return _reject(
+                    f"below_verified_bar(score={hl_score:.2f}<0.45,cat={category})",
+                    category=category,
+                )
+        else:
+            if not has_context:
+                return _reject(f"insufficient_context:{reason}", category=category)
+            tier1_pass = hl_score >= 0.70 and ent_match["has_tier1_entity"]
+            if not tier1_pass:
+                return _reject(
+                    f"below_highlight_bar(score={hl_score:.2f},tier1={ent_match['has_tier1_entity']},verified={verified_acct},cat={category})",
+                    category=category,
+                )
 
         return {
             "is_cricket": True,
@@ -510,12 +516,32 @@ def evaluate_reel_with_vision(
             "reel_category": category,
             "featured_entities": featured,
             "context_summary": context_summary,
-            "has_sufficient_context": True,
-            "reason": f"vision_ok:{category}({hl_score:.2f}) {reason}",
+            "has_sufficient_context": has_context,
+            "reason": f"vision_ok:{category}({hl_score:.2f},verified={verified_acct}) {reason}",
         }
     except Exception as exc:
-        # FAIL CLOSED: never fall back to keyword-only approval on Vision timeout/error
-        return _reject(f"vision_failed_closed:{redact_secrets(exc, max_len=120)}")
+        err_safe = redact_secrets(exc, max_len=120)
+        verified_acct = is_verified_reel_account(owner_handle)
+        cap_lower = (caption or "").lower()
+        has_basic_cricket = any(kw in cap_lower for kw in CRICKET_KEYWORDS) or bool(
+            match_priority_entities(caption or "").get("has_tier1_entity")
+        )
+        if verified_acct and has_basic_cricket:
+            reason_tag = f"vision_error_fail_open_verified_account:{err_safe}"
+            print(f"[dedup] {reason_tag} (owner=@{owner_handle.lstrip('@')})", file=sys.stderr, flush=True)
+            return {
+                "is_cricket": True,
+                "is_promo_or_entertainment": False,
+                "is_highlight_or_moment": True,
+                "highlight_score": 0.55,
+                "reel_category": "match_highlight",
+                "featured_entities": [],
+                "context_summary": (caption or "").strip()[:160],
+                "has_sufficient_context": True,
+                "reason": reason_tag,
+            }
+        # Non-verified account or missing basic cricket context: fail closed
+        return _reject(f"vision_failed_closed:{err_safe}")
 
 
 def is_cricket_reel(
