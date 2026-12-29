@@ -45,7 +45,9 @@ load_dotenv(ROOT_DIR / ".env")
 try:
     from pipeline.dedup import (
         append_publish_log,
+        is_duplicate_story,
         is_throwback_or_old_news,
+        is_within_max_age,
         load_used_ig_posts,
         load_used_urls,
         pipeline_lock,
@@ -73,7 +75,9 @@ try:
 except ImportError:
     from dedup import (
         append_publish_log,
+        is_duplicate_story,
         is_throwback_or_old_news,
+        is_within_max_age,
         load_used_ig_posts,
         load_used_urls,
         pipeline_lock,
@@ -270,11 +274,39 @@ def _fetch_hashtag_socialapis(hashtags: list[str]) -> list[dict[str, Any]]:
     return _filter_and_sort_items(out, skip_pinned=True)
 
 
+def _parse_serper_date(raw: Any, now_utc: datetime | None = None) -> datetime | None:
+    """Parse Serper relative dates ('2 hours ago', '13 hours ago', '1 day ago') or absolute dates.
+
+    Returns None when missing/unparseable so undated X posts fail closed instead of looking brand new.
+    """
+    if not raw:
+        return None
+    s = str(raw).strip()
+    now = now_utc or datetime.now(timezone.utc)
+    m = re.match(r"^(?:about\s+)?(\d+)\s+(minute|min|hour|hr|day|week|month|year)s?\s+ago$", s, flags=re.I)
+    if m:
+        n = int(m.group(1))
+        unit = m.group(2).lower()
+        if unit.startswith("min"):
+            return now - timedelta(minutes=n)
+        if unit.startswith("h"):
+            return now - timedelta(hours=n)
+        if unit.startswith("day"):
+            return now - timedelta(days=n)
+        if unit.startswith("week"):
+            return now - timedelta(weeks=n)
+        if unit.startswith("month"):
+            return now - timedelta(days=30 * n)
+        if unit.startswith("year"):
+            return now - timedelta(days=365 * n)
+    return _parse_ts(s)
+
+
 def fetch_ig_hashtag_candidates(hashtags: list[str], *, max_age_hours: int) -> list[dict[str, Any]]:
     if not hashtags:
         return []
     used_sc = set(load_used_ig_posts().get("used_shortcodes", []))
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+    now_utc = datetime.now(timezone.utc)
 
     adapters = [
         ("apify_hashtag", _fetch_hashtag_apify),
@@ -304,8 +336,12 @@ def fetch_ig_hashtag_candidates(hashtags: list[str], *, max_age_hours: int) -> l
             continue
         if it.get("isPinned") or it.get("isPaidPartnership") or it.get("sponsored"):
             continue
+        ok_age, age_reason = is_within_max_age(it.get("timestamp"), max_age_hours, now_utc=now_utc)
+        if not ok_age:
+            print(f"[watch_trending] {age_reason} (ig_hashtag): {sc}")
+            continue
         dt = _parse_ts(it.get("timestamp"))
-        if dt is None or dt < cutoff:
+        if dt is None:
             continue
         cap = str(it.get("caption") or "").strip()
         if len(cap) < 25:
@@ -329,7 +365,7 @@ def fetch_ig_hashtag_candidates(hashtags: list[str], *, max_age_hours: int) -> l
 # Source 2: X / Twitter Trends via Serper.dev /search (tbs="qdr:d")
 # ---------------------------------------------------------------------------
 
-def fetch_x_trend_candidates(x_queries: list[str], player_watch: list[str]) -> list[dict[str, Any]]:
+def fetch_x_trend_candidates(x_queries: list[str], player_watch: list[str], *, max_age_hours: int = 6) -> list[dict[str, Any]]:
     api_key = (os.getenv("SERPER_API_KEY") or "").strip()
     if not api_key:
         print("[watch_trending] SERPER_API_KEY not set; skipping X/Twitter Serper trend search.")
@@ -390,6 +426,13 @@ def fetch_x_trend_candidates(x_queries: list[str], player_watch: list[str]) -> l
             combined = f"{title}\n{snippet}".strip()
             if len(combined) < 25:
                 continue
+            now_utc = datetime.now(timezone.utc)
+            pub_dt = _parse_serper_date(hit.get("date"), now_utc=now_utc)
+            ok_age, age_reason = is_within_max_age(pub_dt, max_age_hours, now_utc=now_utc)
+            if not ok_age:
+                print(f"[watch_trending] {age_reason} (x_trend): {link} (raw_date={hit.get('date')!r})")
+                continue
+            assert pub_dt is not None
             seen.add(link)
             slug = hashlib.sha1(link.encode("utf-8")).hexdigest()[:10]
             kept.append({
@@ -400,7 +443,7 @@ def fetch_x_trend_candidates(x_queries: list[str], player_watch: list[str]) -> l
                 "text": combined,
                 "title": title or snippet[:120],
                 "source_image": "",
-                "published_at": datetime.now(timezone.utc),
+                "published_at": pub_dt,
             })
 
     return kept
@@ -534,7 +577,7 @@ def run_cycle(*, max_age_hours: int, max_items: int, publish: bool, dry_run: boo
 
         candidates: list[dict[str, Any]] = []
         candidates.extend(fetch_ig_hashtag_candidates(targets["ig_hashtags"], max_age_hours=max_age_hours))
-        candidates.extend(fetch_x_trend_candidates(targets["x_queries"], targets["player_watch"]))
+        candidates.extend(fetch_x_trend_candidates(targets["x_queries"], targets["player_watch"], max_age_hours=max_age_hours))
         print(f"[watch_trending] Total raw unused candidates: {len(candidates)}")
 
         if not candidates:
@@ -546,6 +589,13 @@ def run_cycle(*, max_age_hours: int, max_items: int, publish: bool, dry_run: boo
             if processed >= max_items:
                 break
 
+            ok_age, age_reason = is_within_max_age(cand.get("published_at"), max_age_hours)
+            if not ok_age:
+                print(f"[watch_trending] {age_reason}: {cand['url']}")
+                if not dry_run:
+                    _mark_candidate_seen(cand, "skipped_old_or_no_timestamp", age_reason)
+                continue
+
             tb_hit, tb_reason = is_throwback_or_old_news(cand["text"], cand["title"])
             if tb_hit:
                 print(f"[watch_trending] SKIP_OLD_THROWBACK: {cand['url']} ({tb_reason})")
@@ -553,8 +603,15 @@ def run_cycle(*, max_age_hours: int, max_items: int, publish: bool, dry_run: boo
                     _mark_candidate_seen(cand, "skipped_old_throwback", tb_reason)
                 continue
 
-            # Pre-LLM cooldown check
-            pre_cd = check_subject_story_cooldown(headline=cand["title"], text=cand["text"])
+            dup_pre = is_duplicate_story(cand["text"], headline=cand["title"])
+            if dup_pre["is_duplicate"]:
+                print(f"[watch_trending] {dup_pre['reason']} (pre-check): {cand['url']}")
+                if not dry_run:
+                    _mark_candidate_seen(cand, "skipped_duplicate_story", dup_pre["reason"])
+                continue
+
+            # Pre-LLM cooldown check (72h same-story, 6h same-player for distinct new events)
+            pre_cd = check_subject_story_cooldown(headline=cand["title"], text=cand["text"], same_story_hours=72, same_player_hours=6)
             if pre_cd["skip"]:
                 print(f"[watch_trending] SKIP COOLDOWN (pre-check): {cand['url']} ({pre_cd['reason']})")
                 if not dry_run:
@@ -570,11 +627,24 @@ def run_cycle(*, max_age_hours: int, max_items: int, publish: bool, dry_run: boo
                     _mark_candidate_seen(cand, f"skipped_{verdict['category']}", verdict["reason"])
                 continue
 
-            # Post-gate cooldown check using Gemini's exact subject_name + headline_summary
+            dup_post = is_duplicate_story(
+                cand["text"],
+                subject_name=verdict["subject_name"],
+                headline=verdict["headline_summary"],
+            )
+            if dup_post["is_duplicate"]:
+                print(f"[watch_trending] {dup_post['reason']} (post-gate): {cand['url']}")
+                if not dry_run:
+                    _mark_candidate_seen(cand, "skipped_duplicate_story", dup_post["reason"])
+                continue
+
+            # Post-gate cooldown check (72h same-story, 6h same-player for distinct new events)
             post_cd = check_subject_story_cooldown(
                 subject_name=verdict["subject_name"],
                 headline=verdict["headline_summary"],
                 text=cand["text"],
+                same_story_hours=72,
+                same_player_hours=6,
             )
             if post_cd["skip"]:
                 print(f"[watch_trending] SKIP COOLDOWN (post-gate): {cand['url']} ({post_cd['reason']})")
@@ -720,6 +790,9 @@ def run_cycle(*, max_age_hours: int, max_items: int, publish: bool, dry_run: boo
                     "status": pub_status,
                     "url": cand["url"],
                     "owner": cand["source"],
+                    "subject_name": str(meta.get("subject_name") or verdict["subject_name"]),
+                    "headline": str(meta.get("headline") or verdict["headline_summary"]),
+                    "caption_excerpt": str(cand["text"] or "")[:240],
                 })
 
             _mark_candidate_seen(cand, pub_status, verdict["reason"], media_id=media_id)

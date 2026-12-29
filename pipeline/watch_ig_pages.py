@@ -51,7 +51,9 @@ try:
         check_duplicate_and_promo,
         evaluate_reel_with_vision,
         is_cricket_reel,
+        is_duplicate_story,
         is_throwback_or_old_news,
+        is_within_max_age,
         load_used_ig_posts,
         pipeline_lock,
         save_used_ig_post,
@@ -74,7 +76,9 @@ except ImportError:
         check_duplicate_and_promo,
         evaluate_reel_with_vision,
         is_cricket_reel,
+        is_duplicate_story,
         is_throwback_or_old_news,
+        is_within_max_age,
         load_used_ig_posts,
         pipeline_lock,
         save_used_ig_post,
@@ -270,7 +274,7 @@ def run_posts_group(
                 enriched.append(it)
         items = enriched
 
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+    now_utc = datetime.now(timezone.utc)
     eligible: list[dict[str, Any]] = []
     for it in items:
         sc = str(it.get("shortcode") or "").strip()
@@ -278,8 +282,12 @@ def run_posts_group(
             continue
         if sc in used_set and not dry_run:
             continue
+        ok_age, age_reason = is_within_max_age(it.get("timestamp"), max_age_hours, now_utc=now_utc)
+        if not ok_age:
+            print(f"[watch_ig] {age_reason}: {sc} (@{it.get('ownerUsername')})")
+            continue
         dt = parse_timestamp(it.get("timestamp"))
-        if dt is None or dt < cutoff:
+        if dt is None:
             continue
         if it.get("type") == "Video":
             continue
@@ -323,6 +331,13 @@ def run_posts_group(
         if tb_hit:
             print(f"[watch_ig] SKIP_OLD_THROWBACK: {sc} ({credit}) — {tb_reason}")
             save_used_ig_post(sc, {"type": "post", "owner": credit, "publish_status": "skipped_old_throwback", "url": ig_url, "reason": tb_reason})
+            continue
+
+        dup_pre = is_duplicate_story(it["caption"])
+        if dup_pre["is_duplicate"]:
+            print(f"[watch_ig] {dup_pre['reason']} (pre-check): {sc} ({credit})")
+            save_used_ig_post(sc, {"type": "post", "owner": credit, "publish_status": "skipped_duplicate_story", "url": ig_url, "reason": dup_pre["reason"]})
+            append_publish_log({"shortcode": sc, "type": "post", "media_kind": "post", "importance_score": None, "group": group, "provider": winner, "media_id": None, "status": "skipped_duplicate_story", "owner": credit, "url": ig_url})
             continue
 
         # Early cooldown check BEFORE make_post.py
@@ -437,9 +452,17 @@ def run_posts_group(
         pub_status = "rendered_only"
         media_id = None
         ocr_tb_hit, ocr_tb_reason = is_throwback_or_old_news(it.get("caption", ""), str(meta.get("extracted_image_text") or ""))
+        dup_post = is_duplicate_story(
+            f"{it['caption']} {meta.get('extracted_image_text') or ''}",
+            subject_name=str(meta.get("subject_name") or ""),
+            headline=str(meta.get("headline") or ""),
+        )
         if ocr_tb_hit:
             pub_status = "skipped_old_throwback"
             print(f"[watch_ig] SKIP_OLD_THROWBACK (post-OCR): {sc} — {ocr_tb_reason}")
+        elif dup_post["is_duplicate"]:
+            pub_status = "skipped_duplicate_story"
+            print(f"[watch_ig] {dup_post['reason']} (post-copy): {sc} ({credit})")
         elif post_cd["skip"]:
             pub_status = "skipped_cooldown"
             print(f"[watch_ig] SKIP COOLDOWN (post-LLM): {sc} — {post_cd['reason']}")
@@ -486,6 +509,9 @@ def run_posts_group(
                 "group": group, "provider": winner, "media_id": media_id,
                 "permalink": permalink if media_id else None, "telegram_status": tg_status,
                 "status": pub_status, "owner": credit, "url": ig_url,
+                "subject_name": str(meta.get("subject_name") or ""),
+                "headline": str(meta.get("headline") or it["caption"][:120]),
+                "caption_excerpt": str(it["caption"] or "")[:240],
             })
 
         save_used_ig_post(sc, {
@@ -679,6 +705,10 @@ def run_reels_group(
                 save_used_ig_post(sc, {"type": "reel", "group": "reels", "owner": f"@{it.get('ownerUsername') or 'instagram'}", "publish_status": "skipped_old_throwback", "url": it.get("url") or f"https://www.instagram.com/reel/{sc}/", "reason": tb_reason})
             continue
 
+        ok_age, age_reason = is_within_max_age(it.get("timestamp"), reel_window_mins / 60.0, now_utc=now)
+        if not ok_age:
+            print(f"[watch_ig] {age_reason} (reel): {sc} (@{it.get('ownerUsername')})")
+            continue
         dt = parse_timestamp(it.get("timestamp"))
         if dt is None:
             continue
@@ -863,6 +893,9 @@ def run_reels_group(
                 "permalink": permalink if media_id else None, "telegram_status": tg_status,
                 "status": pub_status, "owner": credit, "url": ig_url,
                 "velocity": winner["velocity"], "rank_score": winner["rank_score"], "playCount": winner["playCount"],
+                "subject_name": ", ".join(winner.get("featured_entities") or [])[:120],
+                "headline": str(winner.get("context_summary") or winner.get("caption") or "")[:120],
+                "caption_excerpt": str(winner.get("caption") or "")[:240],
             })
 
         save_used_ig_post(sc, {
@@ -886,7 +919,7 @@ def main() -> int:
     mode.add_argument("--loop", type=int, metavar="MINUTES", help="Poll continuously every N minutes.")
     parser.add_argument("--group", choices=["priority", "official", "reels", "all"], default="priority")
     parser.add_argument("--provider", default=None, help="Force a specific provider adapter (e.g. apify_laptime).")
-    parser.add_argument("--max-age-hours", type=int, default=6, help="Max post age in hours (posts lanes).")
+    parser.add_argument("--max-age-hours", type=int, default=4, help="Max post age in hours (posts lanes, strict default 4h).")
     parser.add_argument("--max-posts", type=int, default=None, help="Optional cap on posts per cycle.")
     parser.add_argument("--reel-window-mins", type=int, default=180, help="Reel lookback window in minutes.")
     parser.add_argument("--reel-min-age-mins", type=int, default=15, help="Minimum Reel age before ranking.")

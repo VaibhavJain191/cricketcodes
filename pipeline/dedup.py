@@ -30,7 +30,10 @@ USED_STORIES_PATH = OUTPUT_DIR / "used_stories.json"
 PUBLISH_LOG_PATH = OUTPUT_DIR / "publish_log.jsonl"
 
 STALE_LOCK_SECONDS = 15 * 60  # 15 minutes
-STORY_WINDOW_HOURS = 48
+CROSS_SOURCE_DEDUP_HOURS = max(1, int(os.getenv("CROSS_SOURCE_DEDUP_HOURS", "72") or 72))
+STORY_WINDOW_HOURS = max(72, CROSS_SOURCE_DEDUP_HOURS)
+POSTS_DIR = OUTPUT_DIR / "posts"
+_DEDUP_LITE_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 
 try:
     from pipeline.llm_client import call_llm_json
@@ -38,6 +41,401 @@ try:
 except ImportError:
     from llm_client import call_llm_json
     from security import redact_secrets
+
+def _parse_utc_dt(raw: Any) -> datetime | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, datetime):
+        return raw.astimezone(timezone.utc) if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    if isinstance(raw, (int, float)):
+        v = float(raw)
+        if v > 1e12:
+            v /= 1000.0
+        try:
+            return datetime.fromtimestamp(v, tz=timezone.utc)
+        except Exception:
+            return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.isdigit():
+        v = float(s)
+        if v > 1e12:
+            v /= 1000.0
+        try:
+            return datetime.fromtimestamp(v, tz=timezone.utc)
+        except Exception:
+            return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(s)
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def is_within_max_age(
+    published_dt: datetime | str | int | float | None,
+    max_age_hours: float,
+    *,
+    now_utc: datetime | None = None,
+) -> tuple[bool, str]:
+    """Strict UTC age gate: rejects missing/unparseable timestamps AND items older than max_age_hours."""
+    dt = _parse_utc_dt(published_dt)
+    if dt is None:
+        return False, "SKIP_OLD_OR_NO_TIMESTAMP:missing_or_unparseable"
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    age_hours = (now - dt).total_seconds() / 3600.0
+    if age_hours > float(max_age_hours):
+        return False, f"SKIP_OLD_OR_NO_TIMESTAMP:age={age_hours:.1f}h>{float(max_age_hours):g}h"
+    return True, f"age={age_hours:.1f}h<={float(max_age_hours):g}h"
+
+
+_DEDUP_STOPWORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "his", "her", "are", "was", "were",
+    "has", "have", "had", "over", "into", "against", "cricket", "test", "match", "series",
+    "game", "team", "hits", "hit", "brings", "bring", "smashes", "smash", "scores", "score",
+    "makes", "make", "plays", "play", "says", "said", "amid", "after", "before", "during",
+    "very", "just", "now", "new", "next", "upcoming", "its", "their", "out", "off", "all",
+    "but", "not", "who", "what", "when", "where", "how", "why", "will", "would", "could",
+    "about", "more", "than", "also", "been", "being", "one", "two", "three", "four",
+    "gritty", "fighting", "sensational", "stunning", "massive", "huge", "breaking", "update",
+}
+
+_DEDUP_SYNONYMS: tuple[tuple[str, str], ...] = (
+    (r"\bhalf[\s-]century\b", "fifty"),
+    (r"\bdouble[\s-](?:century|hundred|ton)\b", "doublecentury"),
+    (r"\b(?:hundred|ton)\b", "century"),
+    (r"\bnew zealand\b", "nz"),
+    (r"\bsouth africa\b", "sa"),
+    (r"\bwest indies\b", "wi"),
+    (r"\bsri lanka\b", "sl"),
+    (r"\baustralia\b", "aus"),
+    (r"\bengland\b", "eng"),
+    (r"\bpakistan\b", "pak"),
+    (r"\bindia\b", "ind"),
+    (r"\bmelbourne\b", "mcg"),
+    (r"\bsydney\b", "scg"),
+    (r"\bbangalore\b|\bbengaluru\b|\bchinnaswamy\b", "bengaluru"),
+    (r"\bkolkata\b|\beden gardens\b", "kolkata"),
+    (r"\bmumbai\b|\bwankhede\b", "mumbai"),
+    (r"\bsteven\b", "steve"),
+    (r"\bmohd\b|\bmd\b", "mohammed"),
+    (r"\b5[\s-]for\b|\bfive[\s-]for\b|\bfifer\b", "fivefor"),
+    (r"\bhat[\s-]trick\b", "hattrick"),
+    (r"\bruled out\b", "ruledout"),
+    (r"\bappointed\b|\bnames\b|\bnamed\b", "appointed"),
+    (r"\binjured\b|\binjury\b", "injury"),
+    (r"\bretired\b|\bretirement\b|\bretires\b", "retirement"),
+    (r"\bdefeats\b|\bbeats\b|\bbeat\b|\bwins\b|\bwon\b", "beat"),
+)
+
+_DEDUP_EVENT_CUES = {
+    "fifty", "century", "doublecentury", "fivefor", "hattrick",
+    "ruledout", "injury", "appointed", "arrested", "retirement",
+    "suspended", "banned", "dropped", "traded", "retained", "captain",
+}
+
+
+def _normalize_story_tokens(text: str) -> tuple[set[str], set[str], set[str]]:
+    """Return (content_tokens, key_numbers, event_cues) for cross-source story matching."""
+    s = (text or "").lower()
+    s = re.sub(r"https?://\S+", " ", s)
+    s = re.sub(r"@[a-z0-9._]+", " ", s)
+    s = re.sub(r"#", " ", s)
+    for pat, repl in _DEDUP_SYNONYMS:
+        s = re.sub(pat, f" {repl} ", s)
+    raw_tokens = re.findall(r"[a-z0-9]+", s)
+    tokens: set[str] = set()
+    key_nums: set[str] = set()
+    cues: set[str] = set()
+    for tok in raw_tokens:
+        if tok in _DEDUP_STOPWORDS:
+            continue
+        if tok.isdigit():
+            if len(tok) >= 2 and not re.match(r"^(?:19\d{2}|20\d{2})$", tok):
+                key_nums.add(tok)
+                tokens.add(tok)
+            continue
+        if len(tok) >= 2:
+            tokens.add(tok)
+            if tok in _DEDUP_EVENT_CUES:
+                cues.add(tok)
+    return tokens, key_nums, cues
+
+
+def _normalize_subject_name(subject: str) -> str:
+    s = (subject or "").lower()
+    for pat, repl in ((r"\bsteven\b", "steve"), (r"\bmohd\b|\bmd\b", "mohammed")):
+        s = re.sub(pat, repl, s)
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", " ", s)).strip()
+
+
+def _load_recent_published_index(
+    hours: int,
+    *,
+    log_path: Path = PUBLISH_LOG_PATH,
+    stories_path: Path = USED_STORIES_PATH,
+    posts_dir: Path | None = POSTS_DIR,
+    now_utc: datetime | None = None,
+) -> list[dict[str, Any]]:
+    now = now_utc or datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=hours)
+    records: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    def _add(ref_id: str, ts: datetime, subject: str, headline: str, excerpt: str, source: str) -> None:
+        if ts < cutoff or ts > now + timedelta(hours=1):
+            return
+        hl = (headline or "").strip()
+        ex = (excerpt or "").strip()
+        if not hl and not ex:
+            return
+        dedup_k = f"{ref_id}|{hl.lower()[:60]}"
+        if dedup_k in seen_keys:
+            return
+        seen_keys.add(dedup_k)
+        records.append({
+            "ref_id": ref_id,
+            "timestamp": ts.isoformat(),
+            "subject": (subject or "").strip(),
+            "headline": hl,
+            "excerpt": ex[:260],
+            "source": (source or "").strip(),
+        })
+
+    if log_path.exists():
+        try:
+            for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except Exception:
+                    continue
+                if str(entry.get("status") or "").lower() != "published":
+                    continue
+                dt = _parse_utc_dt(entry.get("timestamp"))
+                if dt is None:
+                    continue
+                _add(
+                    str(entry.get("shortcode") or entry.get("url") or "pub_log"),
+                    dt,
+                    str(entry.get("subject_name") or entry.get("subject") or ""),
+                    str(entry.get("headline") or ""),
+                    str(entry.get("caption_excerpt") or entry.get("summary") or ""),
+                    str(entry.get("owner") or entry.get("source") or ""),
+                )
+        except Exception:
+            pass
+
+    if stories_path.exists():
+        try:
+            raw = json.loads(stories_path.read_text(encoding="utf-8"))
+            items = raw.get("stories", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+            for st in items:
+                dt = _parse_utc_dt(st.get("timestamp"))
+                if dt is None:
+                    continue
+                _add(
+                    str(st.get("ref_id") or "used_story"),
+                    dt,
+                    str(st.get("subject") or st.get("subject_name") or ""),
+                    str(st.get("headline") or ""),
+                    str(st.get("summary") or st.get("caption_excerpt") or ""),
+                    str(st.get("source") or ""),
+                )
+        except Exception:
+            pass
+
+    if posts_dir is not None and posts_dir.exists():
+        try:
+            for mp in posts_dir.glob("*.meta.json"):
+                try:
+                    dt = datetime.fromtimestamp(mp.stat().st_mtime, tz=timezone.utc)
+                    if dt < cutoff:
+                        continue
+                    data = json.loads(mp.read_text(encoding="utf-8"))
+                    _add(
+                        mp.stem.replace(".meta", ""),
+                        dt,
+                        str(data.get("subject_name") or ""),
+                        str(data.get("headline") or ""),
+                        str(data.get("subheadline") or data.get("alt_text") or ""),
+                        str(data.get("source") or ""),
+                    )
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    return records
+
+
+def _call_dedup_lite_llm(system_prompt: str, user_prompt: str, *, timeout: int = 15) -> dict[str, Any]:
+    prev = os.environ.get("GEMINI_MODELS")
+    try:
+        cur_models = [m.strip() for m in (prev or "").split(",") if m.strip()]
+        ordered = list(_DEDUP_LITE_MODELS) + [m for m in cur_models if m not in _DEDUP_LITE_MODELS]
+        os.environ["GEMINI_MODELS"] = ",".join(ordered)
+        return call_llm_json(system_prompt, user_prompt, provider="gemini", temperature=0.0, timeout=timeout)
+    finally:
+        if prev is None:
+            os.environ.pop("GEMINI_MODELS", None)
+        else:
+            os.environ["GEMINI_MODELS"] = prev
+
+
+def is_duplicate_story(
+    candidate_text: str,
+    *,
+    subject_name: str = "",
+    headline: str = "",
+    hours: int | None = None,
+    use_llm: bool = True,
+    log_path: Path = PUBLISH_LOG_PATH,
+    stories_path: Path = USED_STORIES_PATH,
+    posts_dir: Path | None = POSTS_DIR,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """72h cross-source duplicate story blocker (Stage 1 fast local + Stage 2 Lite LLM).
+
+    Returns dict: {is_duplicate, stage, matched_ref_id, matched_headline, matched_source, reason}.
+    """
+    window_h = int(hours if hours is not None else CROSS_SOURCE_DEDUP_HOURS)
+    recent = _load_recent_published_index(
+        window_h,
+        log_path=log_path,
+        stories_path=stories_path,
+        posts_dir=posts_dir,
+        now_utc=now_utc,
+    )
+    empty = {
+        "is_duplicate": False,
+        "stage": "none",
+        "matched_ref_id": None,
+        "matched_headline": "",
+        "matched_source": "",
+        "reason": "no_duplicate_match",
+    }
+    if not recent:
+        return empty
+
+    cand_blob = f"{subject_name} {headline} {candidate_text}".strip()
+    cand_tokens, cand_nums, cand_cues = _normalize_story_tokens(cand_blob)
+    cand_subj_norm = _normalize_subject_name(subject_name)
+    cand_blob_norm = f" {_normalize_subject_name(cand_blob)} "
+    if not cand_tokens:
+        return empty
+
+    borderline: list[dict[str, Any]] = []
+    for rec in recent:
+        old_blob = f"{rec['subject']} {rec['headline']} {rec['excerpt']}".strip()
+        old_tokens, old_nums, old_cues = _normalize_story_tokens(old_blob)
+        if not old_tokens:
+            continue
+
+        old_subj_norm = _normalize_subject_name(rec["subject"])
+        same_subject = False
+        if cand_subj_norm and old_subj_norm:
+            same_subject = (
+                cand_subj_norm == old_subj_norm
+                or (len(old_subj_norm.split()) >= 2 and (old_subj_norm in cand_subj_norm or cand_subj_norm in old_subj_norm))
+            )
+            if not same_subject:
+                c_parts = cand_subj_norm.split()
+                o_parts = old_subj_norm.split()
+                if c_parts and o_parts and len(c_parts[-1]) >= 4 and c_parts[-1] == o_parts[-1]:
+                    same_subject = True
+        elif len(old_subj_norm.split()) >= 2:
+            same_subject = f" {old_subj_norm} " in cand_blob_norm
+            if not same_subject:
+                o_toks, _, _ = _normalize_story_tokens(old_subj_norm)
+                same_subject = len(o_toks) >= 2 and o_toks.issubset(cand_tokens)
+
+        inter = cand_tokens & old_tokens
+        union = cand_tokens | old_tokens
+        overlap = len(inter) / min(len(cand_tokens), len(old_tokens))
+        jaccard = len(inter) / len(union) if union else 0.0
+        shared_nums = cand_nums & old_nums
+        shared_cues = cand_cues & old_cues
+
+        # Stage 1: hard local duplicate (zero LLM cost)
+        if (
+            jaccard >= 0.45
+            or overlap >= 0.78
+            or (same_subject and overlap >= 0.65)
+            or (same_subject and shared_nums and len(inter) >= 3)
+            or (same_subject and shared_cues and len(inter) >= 4)
+        ):
+            return {
+                "is_duplicate": True,
+                "stage": "local_fast",
+                "matched_ref_id": rec["ref_id"],
+                "matched_headline": rec["headline"],
+                "matched_source": rec["source"],
+                "reason": (
+                    f"SKIP_DUPLICATE_STORY(local_fast ref={rec['ref_id']} "
+                    f"jaccard={jaccard:.2f} overlap={overlap:.2f} cues={sorted(shared_cues)} nums={sorted(shared_nums)})"
+                ),
+            }
+
+        # Borderline candidate for Stage 2 Lite LLM check
+        if same_subject or overlap >= 0.30:
+            borderline.append({**rec, "_overlap": overlap, "_jaccard": jaccard})
+
+    if not borderline or not use_llm:
+        return empty
+
+    borderline.sort(key=lambda r: (r["_jaccard"], r["_overlap"]), reverse=True)
+    top = borderline[:10]
+    lines = [
+        f"- [{r['ref_id']}] ({r['source'] or 'unknown'}) {r['subject']}: {r['headline']} | {r['excerpt'][:140]}"
+        for r in top
+    ]
+    sys_prompt = "You are a cricket newsroom editor blocking cross-source duplicate posts. Return valid JSON ONLY."
+    usr_prompt = (
+        f"CANDIDATE POST:\nSubject: {subject_name}\nHeadline: {headline}\nText: {(candidate_text or '')[:700]}\n\n"
+        f"RECENTLY PUBLISHED POSTS (LAST {window_h}H):\n" + "\n".join(lines) + "\n\n"
+        "Is this the SAME news event/announcement/match milestone already covered in any recent post above?\n"
+        "A DIFFERENT event for the same player (e.g. a later injury, new squad announcement, or different match scoreline) is NOT a duplicate.\n"
+        "Return JSON ONLY:\n"
+        '{"is_duplicate": true/false, "matched_ref_id": "ref_id or null", "reason": "brief explanation"}'
+    )
+    try:
+        res = _call_dedup_lite_llm(sys_prompt, usr_prompt, timeout=15)
+        if bool(res.get("is_duplicate", False)):
+            m_id = str(res.get("matched_ref_id") or top[0]["ref_id"]).strip()
+            matched = next((r for r in top if r["ref_id"] == m_id), top[0])
+            return {
+                "is_duplicate": True,
+                "stage": "llm_borderline",
+                "matched_ref_id": matched["ref_id"],
+                "matched_headline": matched["headline"],
+                "matched_source": matched["source"],
+                "reason": f"SKIP_DUPLICATE_STORY(llm_borderline ref={matched['ref_id']}: {res.get('reason', '')})",
+            }
+    except Exception as exc:
+        best = top[0]
+        if best["_overlap"] >= 0.65:
+            return {
+                "is_duplicate": True,
+                "stage": "llm_fallback",
+                "matched_ref_id": best["ref_id"],
+                "matched_headline": best["headline"],
+                "matched_source": best["source"],
+                "reason": f"SKIP_DUPLICATE_STORY(llm_err_fallback ref={best['ref_id']}: {redact_secrets(exc, max_len=100)})",
+            }
+    return empty
+
 
 # Hard pre-filter blocklist for obvious non-cricket / entertainment / promo captions
 # (rejected BEFORE Vision even if loose words like "final", "series", or "match" appear)

@@ -47,7 +47,9 @@ try:
     from pipeline.dedup import (
         append_publish_log,
         check_duplicate_and_promo,
+        is_duplicate_story,
         is_throwback_or_old_news,
+        is_within_max_age,
         load_used_urls,
         pipeline_lock,
         save_used_story,
@@ -62,7 +64,9 @@ except ImportError:
     from dedup import (
         append_publish_log,
         check_duplicate_and_promo,
+        is_duplicate_story,
         is_throwback_or_old_news,
+        is_within_max_age,
         load_used_urls,
         pipeline_lock,
         save_used_story,
@@ -89,14 +93,14 @@ def _strip_html(text: str | None) -> str:
     return re.sub(r"\s+", " ", TAG_RE.sub(" ", html.unescape(text))).strip()
 
 
-def _parse_pub_date(raw: str) -> datetime:
+def _parse_pub_date(raw: str) -> datetime | None:
     if not raw:
-        return datetime.now(timezone.utc)
+        return None
     try:
         dt = parsedate_to_datetime(raw.strip())
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     except Exception:
-        return datetime.now(timezone.utc)
+        return None
 
 
 def fetch_espn_rss(timeout: int = 15) -> list[dict[str, Any]]:
@@ -125,6 +129,9 @@ def fetch_espn_rss(timeout: int = 15) -> list[dict[str, Any]]:
         if not title or not link.startswith("http"):
             continue
         dt = _parse_pub_date(pub_raw)
+        if dt is None:
+            print(f"[watch_web_news] SKIP_OLD_OR_NO_TIMESTAMP: {title} (raw_pubDate={pub_raw!r})")
+            continue
         items.append(
             {
                 "title": title,
@@ -166,9 +173,16 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
 
         items = fetch_espn_rss()
         used_urls = load_used_urls()
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
-
-        fresh = [it for it in items if it["published_at"] >= cutoff and it["url"] not in used_urls]
+        now_utc = datetime.now(timezone.utc)
+        fresh = []
+        for it in items:
+            if it["url"] in used_urls:
+                continue
+            ok_age, age_reason = is_within_max_age(it.get("published_at"), max_age_hours, now_utc=now_utc)
+            if not ok_age:
+                print(f"[watch_web_news] {age_reason}: {it['title']}")
+                continue
+            fresh.append(it)
         print(
             f"[watch_web_news] Fetched {len(items)} RSS items | "
             f"{len(fresh)} fresh unused in last {max_age_hours}h (used_urls={len(used_urls)})"
@@ -189,6 +203,13 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
             if tb_hit:
                 print(f"[watch_web_news] SKIP_OLD_THROWBACK: {it['title']} ({tb_reason})")
                 save_used_url(it["url"], {"title": it["title"], "status": "skipped_old_throwback", "reason": tb_reason})
+                continue
+
+            dup_pre = is_duplicate_story(it["summary"], headline=it["title"])
+            if dup_pre["is_duplicate"]:
+                print(f"[watch_web_news] {dup_pre['reason']} — {it['title']}")
+                save_used_url(it["url"], {"title": it["title"], "status": "skipped_duplicate_story", "reason": dup_pre["reason"]})
+                append_publish_log({"shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_kind": "post", "importance_score": None, "media_id": None, "status": "skipped_duplicate_story", "url": it["url"], "headline": it["title"]})
                 continue
 
             cooldown = check_subject_story_cooldown(headline=it["title"], text=it["summary"])
@@ -272,7 +293,12 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
                 append_publish_log({"shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_kind": "post", "importance_score": imp_score, "media_id": None, "status": pub_status, "url": it["url"]})
                 continue
 
-            # Post-LLM cooldown check using Gemini's exact extracted subject_name & headline
+            # Post-LLM 72h cross-source dedup + cooldown check
+            dup_post = is_duplicate_story(
+                story_text,
+                subject_name=str(meta.get("subject_name") or ""),
+                headline=str(meta.get("headline") or it["title"]),
+            )
             post_cd = check_subject_story_cooldown(
                 subject_name=str(meta.get("subject_name") or ""),
                 headline=str(meta.get("headline") or it["title"]),
@@ -280,7 +306,11 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
             )
             pub_status = "rendered_only"
             media_id = None
-            if post_cd["skip"]:
+            if dup_post["is_duplicate"]:
+                pub_status = "skipped_duplicate_story"
+                print(f"[watch_web_news] {dup_post['reason']} (post-LLM) — {it['title']}")
+                append_publish_log({"shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_kind": "post", "importance_score": imp_score, "media_id": None, "status": pub_status, "url": it["url"], "subject_name": str(meta.get("subject_name") or ""), "headline": str(meta.get("headline") or it["title"])})
+            elif post_cd["skip"]:
                 pub_status = "skipped_cooldown"
                 print(f"[watch_web_news] SKIP COOLDOWN (post-LLM): {it['title']} ({post_cd['reason']})")
                 append_publish_log({"shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_kind": "post", "importance_score": imp_score, "media_id": None, "status": pub_status, "url": it["url"]})
@@ -324,6 +354,9 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
                         "shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_kind": "post",
                         "importance_score": imp_score, "media_id": media_id, "permalink": permalink if media_id else None,
                         "telegram_status": tg_status, "status": pub_status, "url": it["url"],
+                        "subject_name": str(meta.get("subject_name") or ""),
+                        "headline": str(meta.get("headline") or it["title"]),
+                        "caption_excerpt": str(it["summary"] or "")[:240],
                     })
 
             save_used_url(it["url"], {"title": it["title"], "status": pub_status, "ig_media_id": media_id})
