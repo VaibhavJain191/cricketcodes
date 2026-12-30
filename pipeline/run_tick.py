@@ -39,7 +39,7 @@ META_PATH = OUTPUT_DIR / "last_tick_meta.json"
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
 
 MAX_POSTS_PER_TICK = 3
-MAX_REELS_PER_TICK = 4
+MAX_REELS_PER_TICK = 2
 NIGHT_MIN_GAP_MINS = 55
 OFFICIAL_MIN_GAP_MINS = 115
 REELS_MIN_GAP_MINS = 30

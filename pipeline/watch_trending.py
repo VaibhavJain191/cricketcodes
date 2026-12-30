@@ -277,7 +277,7 @@ def _fetch_hashtag_socialapis(hashtags: list[str]) -> list[dict[str, Any]]:
 
 
 def _parse_serper_date(raw: Any, now_utc: datetime | None = None) -> datetime | None:
-    """Parse Serper relative dates ('2 hours ago', '13 hours ago', '1 day ago') or absolute dates.
+    """Parse Serper relative dates ('15 minutes ago', '2 hours ago', '2h ago', '1 day ago') or absolute dates.
 
     Returns None when missing/unparseable so undated X posts fail closed instead of looking brand new.
     """
@@ -285,10 +285,33 @@ def _parse_serper_date(raw: Any, now_utc: datetime | None = None) -> datetime | 
         return None
     s = str(raw).strip()
     now = now_utc or datetime.now(timezone.utc)
-    m = re.match(r"^(?:about\s+)?(\d+)\s+(minute|min|hour|hr|day|week|month|year)s?\s+ago$", s, flags=re.I)
+    if s.lower() == "just now":
+        return now
+    m = re.match(
+        r"^(?:about\s+)?(\d+)\s*(minute|min|mins|hour|hr|hrs|day|days|week|weeks|month|months|year|years|m|h|d|w)\s+ago$",
+        s,
+        flags=re.I,
+    )
     if m:
         n = int(m.group(1))
         unit = m.group(2).lower()
+        if unit in {"m", "min", "mins", "minute"}:
+            return now - timedelta(minutes=n)
+        if unit in {"h", "hr", "hrs", "hour"}:
+            return now - timedelta(hours=n)
+        if unit in {"d", "day", "days"}:
+            return now - timedelta(days=n)
+        if unit in {"w", "week", "weeks"}:
+            return now - timedelta(weeks=n)
+        if unit.startswith("mo"):
+            return now - timedelta(days=30 * n)
+        if unit.startswith("y"):
+            return now - timedelta(days=365 * n)
+    # Also handle singular forms like "1 hour ago" / "2 minutes ago"
+    m2 = re.match(r"^(?:about\s+)?(\d+)\s+(minute|min|hour|hr|day|week|month|year)s?\s+ago$", s, flags=re.I)
+    if m2:
+        n = int(m2.group(1))
+        unit = m2.group(2).lower()
         if unit.startswith("min"):
             return now - timedelta(minutes=n)
         if unit.startswith("h"):

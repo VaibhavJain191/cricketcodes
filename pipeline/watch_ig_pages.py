@@ -647,7 +647,7 @@ def run_reels_group(
     max_reels: int = 1,
 ) -> int:
     effective_max_reels = max(1, max_reels)
-    # Live IG Graph API quota gate ONLY (no early post-reserve pause or 40% Reel throttle)
+    # Lightweight post-reserve guard so Reels can never exhaust 100% of daily IG quota and starve posts
     if publish and not dry_run:
         cap = check_daily_publish_caps("reel")
         if not cap["allowed"]:
@@ -656,12 +656,31 @@ def run_reels_group(
         try:
             usage, total = get_quota_status()
             remaining = max(0, total - usage)
-            print(f"[watch_ig] Dynamic IG quota before Reels: {usage}/{total} (remaining={remaining}) | caps={cap['counts']}")
+            try:
+                reserve_pct = max(0.0, min(80.0, float(os.getenv("REEL_QUOTA_RESERVE_PCT", "25") or 25)))
+            except ValueError:
+                reserve_pct = 25.0
+            reserve_slots = max(5, int(total * (reserve_pct / 100.0))) if total > 0 else 0
+            reel_stop_at = max(0, total - reserve_slots)
+            print(
+                f"[watch_ig] Dynamic IG quota before Reels: {usage}/{total} "
+                f"(remaining={remaining}, post_reserve={reserve_slots}, stop_at={reel_stop_at}) | caps={cap['counts']}"
+            )
             if remaining <= 0 or usage >= total:
                 print(f"[watch_ig] QUOTA_EXHAUSTED ({usage}/{total}); stopping Reels cleanly.")
                 append_publish_log({
                     "shortcode": None, "type": "reel", "media_kind": "reel", "importance_score": None,
                     "media_id": None, "status": "SKIPPED_QUOTA_EXHAUSTED", "quota": f"{usage}/{total}",
+                })
+                return 0
+            if usage >= reel_stop_at:
+                print(
+                    f"[watch_ig] SKIPPED_QUOTA_RESERVED_FOR_POSTS "
+                    f"(quota_usage={usage}/{total}, reserve={reserve_slots}, stop_at={reel_stop_at})"
+                )
+                append_publish_log({
+                    "shortcode": None, "type": "reel", "media_kind": "reel", "importance_score": None,
+                    "media_id": None, "status": "SKIPPED_QUOTA_RESERVED_FOR_POSTS", "quota": f"{usage}/{total}",
                 })
                 return 0
         except Exception as exc:

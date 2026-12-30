@@ -33,6 +33,8 @@ STALE_LOCK_SECONDS = 15 * 60  # 15 minutes
 CROSS_SOURCE_DEDUP_HOURS = max(1, int(os.getenv("CROSS_SOURCE_DEDUP_HOURS", "72") or 72))
 DEDUP_CROSS_MEDIA = os.getenv("DEDUP_CROSS_MEDIA", "true").strip().lower() not in {"0", "false", "no", "off"}
 VISUAL_DHASH_MAX_DIST = 8
+DHASH_MIN_BITS_SET = 8
+DHASH_MAX_BITS_SET = 56
 STORY_WINDOW_HOURS = max(72, CROSS_SOURCE_DEDUP_HOURS)
 POSTS_DIR = OUTPUT_DIR / "posts"
 _DEDUP_LITE_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
@@ -44,8 +46,27 @@ def clear_session_published_cache() -> None:
     _SESSION_PUBLISHED_RECORDS.clear()
 
 
+def is_degenerate_dhash(h: str | None) -> bool:
+    """Return True for blank/solid/dark-bar/gradient dhashes with too little entropy."""
+    if not h:
+        return True
+    s = str(h).strip().lower()
+    if len(s) != 16:
+        return True
+    if s in {"0000000000000000", "ffffffffffffffff"}:
+        return True
+    try:
+        ones = int(s, 16).bit_count()
+    except Exception:
+        return True
+    return ones < DHASH_MIN_BITS_SET or ones > DHASH_MAX_BITS_SET
+
+
 def compute_image_dhash(image_input: Path | str | bytes) -> str | None:
-    """Compute a 64-bit perceptual difference hash (16 hex chars) using Pillow."""
+    """Compute a 64-bit perceptual difference hash (16 hex chars) using Pillow.
+
+    Returns None for low-entropy/degenerate frames (dark bars, solid gradients, blank images).
+    """
     try:
         import io
         from PIL import Image
@@ -63,7 +84,10 @@ def compute_image_dhash(image_input: Path | str | bytes) -> str | None:
             off = row * 9
             for col in range(8):
                 bits = (bits << 1) | (1 if pixels[off + col] > pixels[off + col + 1] else 0)
-        return f"{bits:016x}"
+        digest = f"{bits:016x}"
+        if is_degenerate_dhash(digest):
+            return None
+        return digest
     except Exception:
         return None
 
@@ -423,6 +447,39 @@ def _call_dedup_lite_llm(system_prompt: str, user_prompt: str, *, timeout: int =
             os.environ["GEMINI_MODELS"] = prev
 
 
+_DEDUP_GENERIC_MATCH_TOKENS = {
+    "ind", "aus", "eng", "nz", "sa", "pak", "sl", "wi", "ban", "afg", "ire", "zim",
+    "mcg", "scg", "gabba", "lords", "oval", "wankhede", "kolkata", "mumbai", "bengaluru",
+    "ipl", "bbl", "wbbl", "wpl", "wtc", "odi", "t20", "t20i", "ashes", "bgt", "icc", "bcci",
+    "ca", "ecb", "nzc", "csa", "pcb", "slc", "cwi", "day", "session", "innings", "over",
+    "overs", "wicket", "wickets", "run", "runs", "ball", "balls", "box", "boxing", "crowd",
+    "stadium", "field", "pitch", "final", "semifinal", "qualifier", "win", "beat", "loss",
+    "fight", "fighting", "thriller", "moment", "highlights", "highlight", "clip", "watch",
+    "video", "reel", "post", "india", "australia", "england", "zealand", "africa", "indies",
+    "lanka", "pakistan", "cricket", "test", "match", "series", "fifty", "century", "hundred",
+}
+
+
+def _specific_tokens(tokens: set[str]) -> set[str]:
+    return {t for t in tokens if t not in _DEDUP_GENERIC_MATCH_TOKENS}
+
+
+def _extract_subject_variants(subject_raw: str) -> list[str]:
+    """Split comma-separated entity lists (e.g. from Reels) and exclude generic team/league names."""
+    parts = [p.strip() for p in re.split(r"[,;/|]+", subject_raw or "") if p.strip()]
+    out: list[str] = []
+    for p in parts:
+        norm = _normalize_subject_name(p)
+        if not norm:
+            continue
+        toks = set(norm.split())
+        if toks and toks.issubset(_DEDUP_GENERIC_MATCH_TOKENS):
+            continue
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
 def is_duplicate_story(
     candidate_text: str,
     *,
@@ -469,20 +526,26 @@ def is_duplicate_story(
     if not recent:
         return empty
 
-    # Stage 1: Visual perceptual dhash match (zero LLM cost)
-    cand_hashes: list[str] = [str(h).strip().lower() for h in (visual_hashes or []) if h and len(str(h).strip()) == 16]
+    # Stage 1: Visual perceptual dhash match (skip low-entropy/degenerate hashes)
+    cand_hashes: list[str] = [
+        str(h).strip().lower()
+        for h in (visual_hashes or [])
+        if h and not is_degenerate_dhash(str(h))
+    ]
     for ip in (image_paths or []):
         dh = compute_image_dhash(ip)
-        if dh and dh not in cand_hashes:
+        if dh and not is_degenerate_dhash(dh) and dh not in cand_hashes:
             cand_hashes.append(dh)
     if video_path:
         for dh in extract_video_frame_dhashes(video_path):
-            if dh not in cand_hashes:
+            if not is_degenerate_dhash(dh) and dh not in cand_hashes:
                 cand_hashes.append(dh)
 
     if cand_hashes:
         for rec in recent:
             for old_h in (rec.get("visual_hashes") or []):
+                if is_degenerate_dhash(old_h):
+                    continue
                 for new_h in cand_hashes:
                     dist = dhash_hamming_distance(new_h, old_h)
                     if dist <= VISUAL_DHASH_MAX_DIST:
@@ -495,13 +558,14 @@ def is_duplicate_story(
                             "matched_source": rec["source"],
                             "reason": (
                                 f"SKIP_DUPLICATE_STORY (matched={rec.get('media_kind', 'post')}:{rec['ref_id']} "
-                                f"from={rec['source'] or 'unknown'} via=visual_hash dist={dist})"
+                                f"from={rec['source'] or 'unknown'} via=visual_hash dist={dist} hash={new_h})"
                             ),
                         }
 
     cand_blob = f"{subject_name} {headline} {candidate_text}".strip()
     cand_tokens, cand_nums, cand_cues = _normalize_story_tokens(cand_blob)
-    cand_subj_norm = _normalize_subject_name(subject_name)
+    cand_spec = _specific_tokens(cand_tokens)
+    cand_subjects = _extract_subject_variants(subject_name)
     cand_blob_norm = f" {_normalize_subject_name(cand_blob)} "
     if not cand_tokens:
         return empty
@@ -512,40 +576,64 @@ def is_duplicate_story(
         old_tokens, old_nums, old_cues = _normalize_story_tokens(old_blob)
         if not old_tokens:
             continue
+        old_spec = _specific_tokens(old_tokens)
 
-        old_subj_norm = _normalize_subject_name(rec["subject"])
+        old_subjects = _extract_subject_variants(rec["subject"])
         same_subject = False
-        if cand_subj_norm and old_subj_norm:
-            same_subject = (
-                cand_subj_norm == old_subj_norm
-                or (len(old_subj_norm.split()) >= 2 and (old_subj_norm in cand_subj_norm or cand_subj_norm in old_subj_norm))
-            )
-            if not same_subject:
-                c_parts = cand_subj_norm.split()
-                o_parts = old_subj_norm.split()
-                if c_parts and o_parts and len(c_parts[-1]) >= 4 and c_parts[-1] == o_parts[-1]:
-                    same_subject = True
-        elif len(old_subj_norm.split()) >= 2:
-            same_subject = f" {old_subj_norm} " in cand_blob_norm
-            if not same_subject:
-                o_toks, _, _ = _normalize_story_tokens(old_subj_norm)
-                same_subject = len(o_toks) >= 2 and o_toks.issubset(cand_tokens)
+        matched_subj = ""
+        if cand_subjects and old_subjects:
+            for cs in cand_subjects:
+                c_parts = cs.split()
+                for os_ in old_subjects:
+                    o_parts = os_.split()
+                    if (
+                        cs == os_
+                        or (len(o_parts) >= 2 and (os_ in cs or cs in os_))
+                        or (c_parts and o_parts and len(c_parts[-1]) >= 4 and c_parts[-1] == o_parts[-1])
+                    ):
+                        same_subject = True
+                        matched_subj = os_
+                        break
+                if same_subject:
+                    break
+        else:
+            for os_ in old_subjects:
+                if len(os_.split()) >= 2:
+                    if f" {os_} " in cand_blob_norm:
+                        same_subject = True
+                        matched_subj = os_
+                        break
+                    o_toks, _, _ = _normalize_story_tokens(os_)
+                    if len(o_toks) >= 2 and o_toks.issubset(cand_tokens):
+                        same_subject = True
+                        matched_subj = os_
+                        break
 
         inter = cand_tokens & old_tokens
+        spec_inter = cand_spec & old_spec
         union = cand_tokens | old_tokens
         overlap = len(inter) / min(len(cand_tokens), len(old_tokens))
         jaccard = len(inter) / len(union) if union else 0.0
         shared_nums = cand_nums & old_nums
         shared_cues = cand_cues & old_cues
 
-        # Stage 2: fast local text match (zero LLM cost)
-        if (
-            jaccard >= 0.45
-            or overlap >= 0.78
-            or (same_subject and overlap >= 0.65)
-            or (same_subject and shared_nums and len(inter) >= 3)
-            or (same_subject and shared_cues and len(inter) >= 4)
-        ):
+        # Stage 2: fast local text match — require SPECIFIC non-generic overlap (never match-level words alone!)
+        has_specific_anchor = bool(spec_inter) or bool(shared_nums)
+        specific_non_subj = {t for t in spec_inter if t not in set(matched_subj.split())} if matched_subj else spec_inter
+        is_local_dup = False
+        if has_specific_anchor and len(specific_non_subj) >= 2:
+            if (
+                jaccard >= 0.45
+                or (overlap >= 0.78 and len(inter) >= 5)
+                or (same_subject and overlap >= 0.65 and (bool(shared_cues) or bool(shared_nums) or jaccard >= 0.40))
+                or (same_subject and bool(shared_nums) and len(inter) >= 3)
+                or (same_subject and bool(shared_cues) and len(inter) >= 4)
+            ):
+                is_local_dup = True
+        elif same_subject and bool(shared_nums) and len(inter) >= 3:
+            is_local_dup = True
+
+        if is_local_dup:
             return {
                 "is_duplicate": True,
                 "stage": "local_fast",
@@ -555,13 +643,14 @@ def is_duplicate_story(
                 "matched_source": rec["source"],
                 "reason": (
                     f"SKIP_DUPLICATE_STORY (matched={rec.get('media_kind', 'post')}:{rec['ref_id']} "
-                    f"from={rec['source'] or 'unknown'} via=local_fast jaccard={jaccard:.2f} overlap={overlap:.2f})"
+                    f"from={rec['source'] or 'unknown'} via=local_fast jaccard={jaccard:.2f} overlap={overlap:.2f} "
+                    f"tokens={sorted(inter)[:8]} cues={sorted(shared_cues)} nums={sorted(shared_nums)})"
                 ),
             }
 
-        # Stage 3 candidate: shares player/entity OR moderate overlap
-        if same_subject or overlap >= 0.25:
-            borderline.append({**rec, "_overlap": overlap, "_jaccard": jaccard})
+        # Stage 3 candidate: shares a specific player/entity OR meaningful non-generic overlap
+        if same_subject or (overlap >= 0.30 and len(spec_inter) >= 2):
+            borderline.append({**rec, "_overlap": overlap, "_jaccard": jaccard, "_tokens": sorted(inter)[:8]})
 
     if not borderline or not use_llm:
         return empty
@@ -572,12 +661,15 @@ def is_duplicate_story(
         f"- [{r['ref_id']}] ({r.get('media_kind', 'post')}, {r['source'] or 'unknown'}) {r['subject']}: {r['headline']} | {r['excerpt'][:140]}"
         for r in top
     ]
-    sys_prompt = "You are a cricket newsroom editor blocking cross-source duplicate posts and Reels. Return valid JSON ONLY."
+    sys_prompt = "You are a strict cricket newsroom editor. Only block TRUE exact duplicates. Return valid JSON ONLY."
     usr_prompt = (
         f"CANDIDATE ({media_kind or 'item'}):\nSubject: {subject_name}\nHeadline: {headline}\nText: {(candidate_text or '')[:700]}\n\n"
         f"RECENTLY PUBLISHED ITEMS (LAST {window_h}H):\n" + "\n".join(lines) + "\n\n"
-        "Is this the SAME match moment, highlight clip, or news story already uploaded from another source?\n"
-        "A DIFFERENT news event or different wicket/moment for the same player is NOT a duplicate.\n"
+        "STRICT DUPLICATE RULE:\n"
+        "- Return is_duplicate=true ONLY if BOTH items describe the EXACT SAME single event, wicket delivery, "
+        "milestone, injury, quote, or announcement (reposted/rewritten from another source).\n"
+        "- A DIFFERENT stat, wicket, session summary, innings score, injury update, or quote from the SAME match "
+        "or SAME player is NOT a duplicate (return is_duplicate=false).\n"
         "Return JSON ONLY:\n"
         '{"is_duplicate": true/false, "matched_ref_id": "ref_id or null", "reason": "brief explanation"}'
     )
@@ -595,24 +687,18 @@ def is_duplicate_story(
                 "matched_source": matched["source"],
                 "reason": (
                     f"SKIP_DUPLICATE_STORY (matched={matched.get('media_kind', 'post')}:{matched['ref_id']} "
-                    f"from={matched['source'] or 'unknown'} via=llm_borderline)"
+                    f"from={matched['source'] or 'unknown'} via=llm_borderline "
+                    f"tokens={matched.get('_tokens', [])} why={str(res.get('reason', ''))[:100]})"
                 ),
             }
     except Exception as exc:
-        best = top[0]
-        if best["_overlap"] >= 0.65:
-            return {
-                "is_duplicate": True,
-                "stage": "llm_fallback",
-                "matched_ref_id": best["ref_id"],
-                "matched_media_kind": best.get("media_kind", "post"),
-                "matched_headline": best["headline"],
-                "matched_source": best["source"],
-                "reason": (
-                    f"SKIP_DUPLICATE_STORY (matched={best.get('media_kind', 'post')}:{best['ref_id']} "
-                    f"from={best['source'] or 'unknown'} via=llm_fallback err={redact_secrets(exc, max_len=80)})"
-                ),
-            }
+        # Fail OPEN on Gemini timeout/503/error so LLM outages never silently kill posts
+        print(
+            f"[dedup] WARN: llm_borderline error ({redact_secrets(exc, max_len=120)}); failing open (allowing item).",
+            file=sys.stderr,
+            flush=True,
+        )
+        return empty
     return empty
 
 
