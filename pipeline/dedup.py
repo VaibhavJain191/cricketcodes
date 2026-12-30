@@ -31,9 +31,104 @@ PUBLISH_LOG_PATH = OUTPUT_DIR / "publish_log.jsonl"
 
 STALE_LOCK_SECONDS = 15 * 60  # 15 minutes
 CROSS_SOURCE_DEDUP_HOURS = max(1, int(os.getenv("CROSS_SOURCE_DEDUP_HOURS", "72") or 72))
+DEDUP_CROSS_MEDIA = os.getenv("DEDUP_CROSS_MEDIA", "true").strip().lower() not in {"0", "false", "no", "off"}
+VISUAL_DHASH_MAX_DIST = 8
 STORY_WINDOW_HOURS = max(72, CROSS_SOURCE_DEDUP_HOURS)
 POSTS_DIR = OUTPUT_DIR / "posts"
 _DEDUP_LITE_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+_SESSION_PUBLISHED_RECORDS: list[dict[str, Any]] = []
+
+
+def clear_session_published_cache() -> None:
+    """Reset the in-process published story cache (used by tests)."""
+    _SESSION_PUBLISHED_RECORDS.clear()
+
+
+def compute_image_dhash(image_input: Path | str | bytes) -> str | None:
+    """Compute a 64-bit perceptual difference hash (16 hex chars) using Pillow."""
+    try:
+        import io
+        from PIL import Image
+        if isinstance(image_input, (bytes, bytearray)):
+            img = Image.open(io.BytesIO(image_input))
+        else:
+            p = Path(image_input)
+            if not p.exists():
+                return None
+            img = Image.open(p)
+        img = img.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
+        pixels = list(img.getdata())
+        bits = 0
+        for row in range(8):
+            off = row * 9
+            for col in range(8):
+                bits = (bits << 1) | (1 if pixels[off + col] > pixels[off + col + 1] else 0)
+        return f"{bits:016x}"
+    except Exception:
+        return None
+
+
+def dhash_hamming_distance(h1: str, h2: str) -> int:
+    try:
+        return (int(h1, 16) ^ int(h2, 16)).bit_count()
+    except Exception:
+        return 64
+
+
+def extract_video_frame_dhashes(video_path: Path | str | None, *, ratios: tuple[float, ...] = (0.25, 0.50, 0.75)) -> list[str]:
+    """Sample frames from a local video via FFmpeg and return unique 64-bit dhashes."""
+    if not video_path:
+        return []
+    vp = Path(video_path)
+    if not vp.exists():
+        return []
+    import shutil
+    import subprocess
+    import tempfile
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffmpeg_bin or not ffprobe_bin:
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            root = Path(local_app) / "Microsoft" / "WinGet" / "Packages"
+            if not ffmpeg_bin:
+                m = list(root.glob("Gyan.FFmpeg*/ffmpeg-*/bin/ffmpeg.exe"))
+                ffmpeg_bin = str(m[0]) if m else None
+            if not ffprobe_bin:
+                m = list(root.glob("Gyan.FFmpeg*/ffmpeg-*/bin/ffprobe.exe"))
+                ffprobe_bin = str(m[0]) if m else None
+    if not ffmpeg_bin or not ffprobe_bin:
+        return []
+
+    try:
+        r = subprocess.run(
+            [ffprobe_bin, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(vp)],
+            capture_output=True, text=True, timeout=15,
+        )
+        dur = float((r.stdout or "").strip().splitlines()[0]) if r.returncode == 0 and (r.stdout or "").strip() else 0.0
+    except Exception:
+        dur = 0.0
+    if dur <= 0.5:
+        return []
+
+    hashes: list[str] = []
+    with tempfile.TemporaryDirectory() as td:
+        for i, ratio in enumerate(ratios):
+            t_s = max(0.05, min(dur - 0.1, dur * ratio))
+            out_jpg = Path(td) / f"f_{i}.jpg"
+            try:
+                subprocess.run(
+                    [ffmpeg_bin, "-y", "-ss", f"{t_s:.2f}", "-i", str(vp), "-frames:v", "1", "-q:v", "4", str(out_jpg)],
+                    capture_output=True, timeout=20,
+                )
+                if out_jpg.exists() and out_jpg.stat().st_size > 0:
+                    dh = compute_image_dhash(out_jpg)
+                    if dh and dh not in hashes:
+                        hashes.append(dh)
+            except Exception:
+                continue
+    return hashes
 
 try:
     from pipeline.llm_client import call_llm_json
@@ -191,25 +286,53 @@ def _load_recent_published_index(
     records: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
 
-    def _add(ref_id: str, ts: datetime, subject: str, headline: str, excerpt: str, source: str) -> None:
+    def _add(
+        ref_id: str,
+        ts: datetime,
+        subject: str,
+        headline: str,
+        excerpt: str,
+        source: str,
+        media_kind: str = "post",
+        visual_hashes: list[str] | None = None,
+    ) -> None:
         if ts < cutoff or ts > now + timedelta(hours=1):
             return
         hl = (headline or "").strip()
         ex = (excerpt or "").strip()
-        if not hl and not ex:
+        v_hashes = [str(h).strip().lower() for h in (visual_hashes or []) if h and len(str(h).strip()) == 16]
+        if not hl and not ex and not v_hashes:
             return
-        dedup_k = f"{ref_id}|{hl.lower()[:60]}"
+        dedup_k = f"{media_kind}|{ref_id}|{hl.lower()[:60]}"
         if dedup_k in seen_keys:
             return
         seen_keys.add(dedup_k)
         records.append({
             "ref_id": ref_id,
+            "media_kind": (media_kind or "post").strip().lower(),
             "timestamp": ts.isoformat(),
             "subject": (subject or "").strip(),
             "headline": hl,
             "excerpt": ex[:260],
             "source": (source or "").strip(),
+            "visual_hashes": v_hashes,
         })
+
+    # Include in-memory session cache FIRST so items #2/#3/#4 in the same tick see item #1 immediately
+    for sess in _SESSION_PUBLISHED_RECORDS:
+        dt = _parse_utc_dt(sess.get("published_at") or sess.get("timestamp"))
+        if dt is None:
+            continue
+        _add(
+            str(sess.get("ref_id") or "session"),
+            dt,
+            str(sess.get("subject") or sess.get("subject_name") or ""),
+            str(sess.get("headline") or ""),
+            str(sess.get("caption_excerpt") or sess.get("summary") or ""),
+            str(sess.get("source_handle") or sess.get("source") or ""),
+            str(sess.get("media_kind") or "post"),
+            sess.get("visual_hashes") if isinstance(sess.get("visual_hashes"), list) else [],
+        )
 
     if log_path.exists():
         try:
@@ -223,7 +346,7 @@ def _load_recent_published_index(
                     continue
                 if str(entry.get("status") or "").lower() != "published":
                     continue
-                dt = _parse_utc_dt(entry.get("timestamp"))
+                dt = _parse_utc_dt(entry.get("published_at") or entry.get("timestamp"))
                 if dt is None:
                     continue
                 _add(
@@ -232,7 +355,9 @@ def _load_recent_published_index(
                     str(entry.get("subject_name") or entry.get("subject") or ""),
                     str(entry.get("headline") or ""),
                     str(entry.get("caption_excerpt") or entry.get("summary") or ""),
-                    str(entry.get("owner") or entry.get("source") or ""),
+                    str(entry.get("source_handle") or entry.get("owner") or entry.get("source") or ""),
+                    str(entry.get("media_kind") or entry.get("type") or "post"),
+                    entry.get("visual_hashes") if isinstance(entry.get("visual_hashes"), list) else [],
                 )
         except Exception:
             pass
@@ -242,7 +367,7 @@ def _load_recent_published_index(
             raw = json.loads(stories_path.read_text(encoding="utf-8"))
             items = raw.get("stories", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
             for st in items:
-                dt = _parse_utc_dt(st.get("timestamp"))
+                dt = _parse_utc_dt(st.get("published_at") or st.get("timestamp"))
                 if dt is None:
                     continue
                 _add(
@@ -250,8 +375,10 @@ def _load_recent_published_index(
                     dt,
                     str(st.get("subject") or st.get("subject_name") or ""),
                     str(st.get("headline") or ""),
-                    str(st.get("summary") or st.get("caption_excerpt") or ""),
-                    str(st.get("source") or ""),
+                    str(st.get("caption_excerpt") or st.get("summary") or ""),
+                    str(st.get("source_handle") or st.get("source") or ""),
+                    str(st.get("media_kind") or "post"),
+                    st.get("visual_hashes") if isinstance(st.get("visual_hashes"), list) else [],
                 )
         except Exception:
             pass
@@ -271,6 +398,8 @@ def _load_recent_published_index(
                         str(data.get("headline") or ""),
                         str(data.get("subheadline") or data.get("alt_text") or ""),
                         str(data.get("source") or ""),
+                        "post",
+                        data.get("visual_hashes") if isinstance(data.get("visual_hashes"), list) else [],
                     )
                 except Exception:
                     continue
@@ -299,6 +428,10 @@ def is_duplicate_story(
     *,
     subject_name: str = "",
     headline: str = "",
+    media_kind: str = "",
+    image_paths: list[Path | str] | None = None,
+    video_path: Path | str | None = None,
+    visual_hashes: list[str] | None = None,
     hours: int | None = None,
     use_llm: bool = True,
     log_path: Path = PUBLISH_LOG_PATH,
@@ -306,11 +439,13 @@ def is_duplicate_story(
     posts_dir: Path | None = POSTS_DIR,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """72h cross-source duplicate story blocker (Stage 1 fast local + Stage 2 Lite LLM).
-
-    Returns dict: {is_duplicate, stage, matched_ref_id, matched_headline, matched_source, reason}.
+    """3-stage 72h cross-source & cross-media duplicate blocker:
+      1. Visual 64-bit dhash match (Hamming distance <= 8, zero LLM cost)
+      2. Fast local text/synonym/score match (zero LLM cost)
+      3. Borderline Lite LLM check (shares player/team/entity)
     """
     window_h = int(hours if hours is not None else CROSS_SOURCE_DEDUP_HOURS)
+    cross_media = os.getenv("DEDUP_CROSS_MEDIA", "true").strip().lower() not in {"0", "false", "no", "off"}
     recent = _load_recent_published_index(
         window_h,
         log_path=log_path,
@@ -318,16 +453,51 @@ def is_duplicate_story(
         posts_dir=posts_dir,
         now_utc=now_utc,
     )
+    if not cross_media and media_kind:
+        mk_low = media_kind.strip().lower()
+        recent = [r for r in recent if r.get("media_kind", "post") == mk_low]
+
     empty = {
         "is_duplicate": False,
         "stage": "none",
         "matched_ref_id": None,
+        "matched_media_kind": "",
         "matched_headline": "",
         "matched_source": "",
         "reason": "no_duplicate_match",
     }
     if not recent:
         return empty
+
+    # Stage 1: Visual perceptual dhash match (zero LLM cost)
+    cand_hashes: list[str] = [str(h).strip().lower() for h in (visual_hashes or []) if h and len(str(h).strip()) == 16]
+    for ip in (image_paths or []):
+        dh = compute_image_dhash(ip)
+        if dh and dh not in cand_hashes:
+            cand_hashes.append(dh)
+    if video_path:
+        for dh in extract_video_frame_dhashes(video_path):
+            if dh not in cand_hashes:
+                cand_hashes.append(dh)
+
+    if cand_hashes:
+        for rec in recent:
+            for old_h in (rec.get("visual_hashes") or []):
+                for new_h in cand_hashes:
+                    dist = dhash_hamming_distance(new_h, old_h)
+                    if dist <= VISUAL_DHASH_MAX_DIST:
+                        return {
+                            "is_duplicate": True,
+                            "stage": "visual_hash",
+                            "matched_ref_id": rec["ref_id"],
+                            "matched_media_kind": rec.get("media_kind", "post"),
+                            "matched_headline": rec["headline"],
+                            "matched_source": rec["source"],
+                            "reason": (
+                                f"SKIP_DUPLICATE_STORY (matched={rec.get('media_kind', 'post')}:{rec['ref_id']} "
+                                f"from={rec['source'] or 'unknown'} via=visual_hash dist={dist})"
+                            ),
+                        }
 
     cand_blob = f"{subject_name} {headline} {candidate_text}".strip()
     cand_tokens, cand_nums, cand_cues = _normalize_story_tokens(cand_blob)
@@ -368,7 +538,7 @@ def is_duplicate_story(
         shared_nums = cand_nums & old_nums
         shared_cues = cand_cues & old_cues
 
-        # Stage 1: hard local duplicate (zero LLM cost)
+        # Stage 2: fast local text match (zero LLM cost)
         if (
             jaccard >= 0.45
             or overlap >= 0.78
@@ -380,16 +550,17 @@ def is_duplicate_story(
                 "is_duplicate": True,
                 "stage": "local_fast",
                 "matched_ref_id": rec["ref_id"],
+                "matched_media_kind": rec.get("media_kind", "post"),
                 "matched_headline": rec["headline"],
                 "matched_source": rec["source"],
                 "reason": (
-                    f"SKIP_DUPLICATE_STORY(local_fast ref={rec['ref_id']} "
-                    f"jaccard={jaccard:.2f} overlap={overlap:.2f} cues={sorted(shared_cues)} nums={sorted(shared_nums)})"
+                    f"SKIP_DUPLICATE_STORY (matched={rec.get('media_kind', 'post')}:{rec['ref_id']} "
+                    f"from={rec['source'] or 'unknown'} via=local_fast jaccard={jaccard:.2f} overlap={overlap:.2f})"
                 ),
             }
 
-        # Borderline candidate for Stage 2 Lite LLM check
-        if same_subject or overlap >= 0.30:
+        # Stage 3 candidate: shares player/entity OR moderate overlap
+        if same_subject or overlap >= 0.25:
             borderline.append({**rec, "_overlap": overlap, "_jaccard": jaccard})
 
     if not borderline or not use_llm:
@@ -398,15 +569,15 @@ def is_duplicate_story(
     borderline.sort(key=lambda r: (r["_jaccard"], r["_overlap"]), reverse=True)
     top = borderline[:10]
     lines = [
-        f"- [{r['ref_id']}] ({r['source'] or 'unknown'}) {r['subject']}: {r['headline']} | {r['excerpt'][:140]}"
+        f"- [{r['ref_id']}] ({r.get('media_kind', 'post')}, {r['source'] or 'unknown'}) {r['subject']}: {r['headline']} | {r['excerpt'][:140]}"
         for r in top
     ]
-    sys_prompt = "You are a cricket newsroom editor blocking cross-source duplicate posts. Return valid JSON ONLY."
+    sys_prompt = "You are a cricket newsroom editor blocking cross-source duplicate posts and Reels. Return valid JSON ONLY."
     usr_prompt = (
-        f"CANDIDATE POST:\nSubject: {subject_name}\nHeadline: {headline}\nText: {(candidate_text or '')[:700]}\n\n"
-        f"RECENTLY PUBLISHED POSTS (LAST {window_h}H):\n" + "\n".join(lines) + "\n\n"
-        "Is this the SAME news event/announcement/match milestone already covered in any recent post above?\n"
-        "A DIFFERENT event for the same player (e.g. a later injury, new squad announcement, or different match scoreline) is NOT a duplicate.\n"
+        f"CANDIDATE ({media_kind or 'item'}):\nSubject: {subject_name}\nHeadline: {headline}\nText: {(candidate_text or '')[:700]}\n\n"
+        f"RECENTLY PUBLISHED ITEMS (LAST {window_h}H):\n" + "\n".join(lines) + "\n\n"
+        "Is this the SAME match moment, highlight clip, or news story already uploaded from another source?\n"
+        "A DIFFERENT news event or different wicket/moment for the same player is NOT a duplicate.\n"
         "Return JSON ONLY:\n"
         '{"is_duplicate": true/false, "matched_ref_id": "ref_id or null", "reason": "brief explanation"}'
     )
@@ -419,9 +590,13 @@ def is_duplicate_story(
                 "is_duplicate": True,
                 "stage": "llm_borderline",
                 "matched_ref_id": matched["ref_id"],
+                "matched_media_kind": matched.get("media_kind", "post"),
                 "matched_headline": matched["headline"],
                 "matched_source": matched["source"],
-                "reason": f"SKIP_DUPLICATE_STORY(llm_borderline ref={matched['ref_id']}: {res.get('reason', '')})",
+                "reason": (
+                    f"SKIP_DUPLICATE_STORY (matched={matched.get('media_kind', 'post')}:{matched['ref_id']} "
+                    f"from={matched['source'] or 'unknown'} via=llm_borderline)"
+                ),
             }
     except Exception as exc:
         best = top[0]
@@ -430,9 +605,13 @@ def is_duplicate_story(
                 "is_duplicate": True,
                 "stage": "llm_fallback",
                 "matched_ref_id": best["ref_id"],
+                "matched_media_kind": best.get("media_kind", "post"),
                 "matched_headline": best["headline"],
                 "matched_source": best["source"],
-                "reason": f"SKIP_DUPLICATE_STORY(llm_err_fallback ref={best['ref_id']}: {redact_secrets(exc, max_len=100)})",
+                "reason": (
+                    f"SKIP_DUPLICATE_STORY (matched={best.get('media_kind', 'post')}:{best['ref_id']} "
+                    f"from={best['source'] or 'unknown'} via=llm_fallback err={redact_secrets(exc, max_len=80)})"
+                ),
             }
     return empty
 
@@ -701,18 +880,31 @@ def save_used_story(
     source: str,
     ref_id: str,
     summary: str = "",
+    media_kind: str = "post",
+    source_handle: str = "",
+    published_at: str = "",
+    visual_hashes: list[str] | None = None,
 ) -> None:
+    now_iso = published_at or datetime.now(timezone.utc).isoformat()
+    v_hashes = [str(h).strip().lower() for h in (visual_hashes or []) if h and len(str(h).strip()) == 16]
+    rec = {
+        "timestamp": now_iso,
+        "published_at": now_iso,
+        "media_kind": (media_kind or "post").strip().lower(),
+        "headline": headline,
+        "subject": subject,
+        "subject_name": subject,
+        "summary": summary[:280],
+        "caption_excerpt": summary[:280],
+        "source": source,
+        "source_handle": source_handle or source,
+        "ref_id": ref_id,
+        "visual_hashes": v_hashes,
+    }
+    # Immediately update in-memory session cache so items #2/#3/#4 in the same tick see item #1
+    _SESSION_PUBLISHED_RECORDS.append(rec)
     recent = load_recent_stories(hours=STORY_WINDOW_HOURS)
-    recent.append(
-        {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "headline": headline,
-            "subject": subject,
-            "summary": summary[:280],
-            "source": source,
-            "ref_id": ref_id,
-        }
-    )
+    recent.append(rec)
     USED_STORIES_PATH.parent.mkdir(parents=True, exist_ok=True)
     USED_STORIES_PATH.write_text(
         json.dumps({"stories": recent[-250:]}, indent=2, ensure_ascii=False),

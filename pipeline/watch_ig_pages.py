@@ -49,7 +49,9 @@ try:
     from pipeline.dedup import (
         append_publish_log,
         check_duplicate_and_promo,
+        compute_image_dhash,
         evaluate_reel_with_vision,
+        extract_video_frame_dhashes,
         is_cricket_reel,
         is_duplicate_story,
         is_throwback_or_old_news,
@@ -74,7 +76,9 @@ except ImportError:
     from dedup import (
         append_publish_log,
         check_duplicate_and_promo,
+        compute_image_dhash,
         evaluate_reel_with_vision,
+        extract_video_frame_dhashes,
         is_cricket_reel,
         is_duplicate_story,
         is_throwback_or_old_news,
@@ -456,6 +460,8 @@ def run_posts_group(
             f"{it['caption']} {meta.get('extracted_image_text') or ''}",
             subject_name=str(meta.get("subject_name") or ""),
             headline=str(meta.get("headline") or ""),
+            media_kind="post",
+            image_paths=[out_png] if out_png.exists() else None,
         )
         if ocr_tb_hit:
             pub_status = "skipped_old_throwback"
@@ -504,14 +510,17 @@ def run_posts_group(
                         importance_score=imp_score,
                     )
                     tg_status = str(tg_res.get("status") or "telegram_skipped")
+            post_hashes = [h for h in [compute_image_dhash(out_png)] if h] if out_png.exists() else []
             append_publish_log({
                 "shortcode": sc, "type": "post", "media_kind": "post", "importance_score": imp_score,
                 "group": group, "provider": winner, "media_id": media_id,
                 "permalink": permalink if media_id else None, "telegram_status": tg_status,
-                "status": pub_status, "owner": credit, "url": ig_url,
+                "status": pub_status, "owner": credit, "source_handle": credit, "url": ig_url,
+                "published_at": datetime.now(timezone.utc).isoformat(),
                 "subject_name": str(meta.get("subject_name") or ""),
                 "headline": str(meta.get("headline") or it["caption"][:120]),
                 "caption_excerpt": str(it["caption"] or "")[:240],
+                "visual_hashes": post_hashes,
             })
 
         save_used_ig_post(sc, {
@@ -526,6 +535,9 @@ def run_posts_group(
                 subject=str(meta.get("subject_name") or ""),
                 summary=it["caption"][:240],
                 source=credit,
+                source_handle=credit,
+                media_kind="post",
+                visual_hashes=post_hashes if publish else [],
                 ref_id=sc,
             )
         processed += 1
@@ -826,6 +838,22 @@ def run_reels_group(
         credit = format_source_credit("ig", winner["ownerUsername"] or "instagram")
         ig_url = winner.get("url") or f"https://www.instagram.com/reel/{sc}/"
         video_url = winner.get("videoUrl") or ig_url
+        reel_entities_str = ", ".join(winner.get("featured_entities") or [])[:120]
+        reel_headline = str(winner.get("context_summary") or winner.get("caption") or "")[:120]
+
+        # Pre-download cross-media / cross-source dedup check (catches same-tick Reel #1 and post<->reel dupes)
+        dup_reel_pre = is_duplicate_story(
+            str(winner.get("caption") or ""),
+            subject_name=reel_entities_str,
+            headline=reel_headline,
+            media_kind="reel",
+        )
+        if dup_reel_pre["is_duplicate"]:
+            print(f"[watch_ig] {dup_reel_pre['reason']} (pre-download reel={sc} from={credit})")
+            save_used_ig_post(sc, {"type": "reel", "group": "reels", "owner": credit, "url": ig_url, "publish_status": "skipped_duplicate_story", "reason": dup_reel_pre["reason"], "ig_media_id": None})
+            append_publish_log({"shortcode": sc, "type": "reel", "media_kind": "reel", "importance_score": None, "group": "reels", "provider": winner_provider, "media_id": None, "status": "skipped_duplicate_story", "owner": credit, "source_handle": credit, "url": ig_url, "headline": reel_headline})
+            continue
+
         REELS_DIR.mkdir(parents=True, exist_ok=True)
         out_mp4 = REELS_DIR / f"{sc}.mp4"
         out_txt = REELS_DIR / f"{sc}.txt"
@@ -854,7 +882,31 @@ def run_reels_group(
         if "SKIP_REASON=reel_too_long" in ov_out:
             print(f"[watch_ig] SKIP Reel {sc}: exceeds 180s cutoff.")
             save_used_ig_post(sc, {"type": "reel", "group": "reels", "owner": credit, "url": ig_url, "publish_status": "skipped_reel_too_long", "ig_media_id": None})
-            append_publish_log({"shortcode": sc, "type": "reel", "media_kind": "reel", "importance_score": None, "group": "reels", "provider": winner_provider, "media_id": None, "status": "skipped_reel_too_long", "owner": credit, "url": ig_url})
+            append_publish_log({"shortcode": sc, "type": "reel", "media_kind": "reel", "importance_score": None, "group": "reels", "provider": winner_provider, "media_id": None, "status": "skipped_reel_too_long", "owner": credit, "source_handle": credit, "url": ig_url})
+            continue
+
+        # Pre-upload visual dhash + text dedup (cover + 25%/50%/75% sampled frames)
+        cover_jpg = out_mp4.with_name(f"{out_mp4.stem}_cover.jpg")
+        reel_hashes: list[str] = []
+        if cover_jpg.exists():
+            ch = compute_image_dhash(cover_jpg)
+            if ch:
+                reel_hashes.append(ch)
+        for fh in extract_video_frame_dhashes(out_mp4):
+            if fh not in reel_hashes:
+                reel_hashes.append(fh)
+
+        dup_reel_post = is_duplicate_story(
+            str(winner.get("caption") or ""),
+            subject_name=reel_entities_str,
+            headline=reel_headline,
+            media_kind="reel",
+            visual_hashes=reel_hashes,
+        )
+        if dup_reel_post["is_duplicate"]:
+            print(f"[watch_ig] {dup_reel_post['reason']} (pre-upload reel={sc} from={credit})")
+            save_used_ig_post(sc, {"type": "reel", "group": "reels", "owner": credit, "url": ig_url, "publish_status": "skipped_duplicate_story", "reason": dup_reel_post["reason"], "ig_media_id": None})
+            append_publish_log({"shortcode": sc, "type": "reel", "media_kind": "reel", "importance_score": None, "group": "reels", "provider": winner_provider, "media_id": None, "status": "skipped_duplicate_story", "owner": credit, "source_handle": credit, "url": ig_url, "headline": reel_headline, "visual_hashes": reel_hashes})
             continue
 
         pub_status = "rendered_only"
@@ -877,7 +929,6 @@ def run_reels_group(
                 pub_status = "publish_error"
                 print(f"[watch_ig] ERROR publishing Reel {sc}: {redact_secrets(exc, max_len=180)}", file=sys.stderr)
             if media_id:
-                cover_jpg = out_mp4.with_name(f"{out_mp4.stem}_cover.jpg")
                 tg_res = send_telegram_teaser(
                     media_kind="reel",
                     permalink=permalink,
@@ -887,15 +938,28 @@ def run_reels_group(
                     importance_score=None,
                 )
                 tg_status = str(tg_res.get("status") or "telegram_skipped")
+                # Record immediately into used_stories + in-memory cache so Reels #2/#3/#4 in the same tick see it
+                save_used_story(
+                    headline=reel_headline,
+                    subject=reel_entities_str,
+                    summary=str(winner.get("caption") or "")[:280],
+                    source=credit,
+                    source_handle=credit,
+                    media_kind="reel",
+                    visual_hashes=reel_hashes,
+                    ref_id=sc,
+                )
             append_publish_log({
                 "shortcode": sc, "type": "reel", "media_kind": "reel", "importance_score": None,
                 "group": "reels", "provider": winner_provider, "media_id": media_id,
                 "permalink": permalink if media_id else None, "telegram_status": tg_status,
-                "status": pub_status, "owner": credit, "url": ig_url,
+                "status": pub_status, "owner": credit, "source_handle": credit, "url": ig_url,
+                "published_at": datetime.now(timezone.utc).isoformat(),
                 "velocity": winner["velocity"], "rank_score": winner["rank_score"], "playCount": winner["playCount"],
-                "subject_name": ", ".join(winner.get("featured_entities") or [])[:120],
-                "headline": str(winner.get("context_summary") or winner.get("caption") or "")[:120],
+                "subject_name": reel_entities_str,
+                "headline": reel_headline,
                 "caption_excerpt": str(winner.get("caption") or "")[:240],
+                "visual_hashes": reel_hashes,
             })
 
         save_used_ig_post(sc, {

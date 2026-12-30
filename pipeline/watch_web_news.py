@@ -47,6 +47,7 @@ try:
     from pipeline.dedup import (
         append_publish_log,
         check_duplicate_and_promo,
+        compute_image_dhash,
         is_duplicate_story,
         is_throwback_or_old_news,
         is_within_max_age,
@@ -64,6 +65,7 @@ except ImportError:
     from dedup import (
         append_publish_log,
         check_duplicate_and_promo,
+        compute_image_dhash,
         is_duplicate_story,
         is_throwback_or_old_news,
         is_within_max_age,
@@ -298,6 +300,8 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
                 story_text,
                 subject_name=str(meta.get("subject_name") or ""),
                 headline=str(meta.get("headline") or it["title"]),
+                media_kind="rss_post",
+                image_paths=[out_png] if out_png.exists() else None,
             )
             post_cd = check_subject_story_cooldown(
                 subject_name=str(meta.get("subject_name") or ""),
@@ -350,13 +354,17 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
                             importance_score=imp_score,
                         )
                         tg_status = str(tg_res.get("status") or "telegram_skipped")
+                    rss_hashes = [h for h in [compute_image_dhash(out_png)] if h] if out_png.exists() else []
                     append_publish_log({
-                        "shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_kind": "post",
+                        "shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_kind": "rss_post",
                         "importance_score": imp_score, "media_id": media_id, "permalink": permalink if media_id else None,
                         "telegram_status": tg_status, "status": pub_status, "url": it["url"],
+                        "source_handle": outlet_name,
+                        "published_at": datetime.now(timezone.utc).isoformat(),
                         "subject_name": str(meta.get("subject_name") or ""),
                         "headline": str(meta.get("headline") or it["title"]),
                         "caption_excerpt": str(it["summary"] or "")[:240],
+                        "visual_hashes": rss_hashes,
                     })
 
             save_used_url(it["url"], {"title": it["title"], "status": pub_status, "ig_media_id": media_id})
@@ -367,6 +375,9 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
                     subject=str(meta.get("subject_name") or ""),
                     summary=it["summary"],
                     source=outlet_name,
+                    source_handle=outlet_name,
+                    media_kind="rss_post",
+                    visual_hashes=rss_hashes if publish else [],
                     ref_id=f"rss_{it['slug']}",
                 )
             processed += 1

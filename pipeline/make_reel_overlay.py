@@ -98,6 +98,162 @@ def find_ffmpeg() -> str:
     )
 
 
+def find_ffprobe() -> str | None:
+    found = shutil.which("ffprobe")
+    if found:
+        return found
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        winget_root = Path(local_app) / "Microsoft" / "WinGet" / "Packages"
+        matches = list(winget_root.glob("Gyan.FFmpeg*/ffmpeg-*/bin/ffprobe.exe"))
+        if matches:
+            return str(matches[0])
+    try:
+        ff = Path(find_ffmpeg())
+        sibling = ff.with_name("ffprobe.exe" if ff.suffix.lower() == ".exe" else "ffprobe")
+        if sibling.exists():
+            return str(sibling)
+    except Exception:
+        pass
+    return None
+
+
+def probe_media_info(path: Path) -> tuple[float | None, bool]:
+    """Return (duration_seconds, has_audio_stream) via ffprobe."""
+    ffprobe_bin = find_ffprobe()
+    if not ffprobe_bin or not Path(path).exists():
+        return None, False
+    dur: float | None = None
+    has_audio = False
+    try:
+        r_dur = subprocess.run(
+            [ffprobe_bin, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        raw_d = (r_dur.stdout or "").strip().splitlines()
+        if r_dur.returncode == 0 and raw_d:
+            val = float(raw_d[0].strip())
+            if val > 0:
+                dur = val
+    except Exception:
+        dur = None
+    try:
+        r_aud = subprocess.run(
+            [ffprobe_bin, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        has_audio = r_aud.returncode == 0 and "audio" in (r_aud.stdout or "").lower()
+    except Exception:
+        has_audio = False
+    return dur, has_audio
+
+
+def trim_reel_video(input_path: Path, output_path: Path) -> tuple[Path, bool, str]:
+    """Trim start & end of a Reel cleanly (env-configurable, safe 15%/side cap, 6s floor).
+
+    Returns (effective_video_path, was_trimmed, status_note).
+    Falls back cleanly to untrimmed input_path if FFmpeg/ffprobe fails or clip is too short.
+    """
+    enabled = (os.getenv("REEL_TRIM_ENABLED", "true").strip().lower() not in {"0", "false", "no", "off"})
+    if not enabled:
+        return input_path, False, "trim_disabled"
+
+    def _env_float(name: str, default: float) -> float:
+        raw = (os.getenv(name) or "").strip()
+        if not raw:
+            return default
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return default
+
+    trim_start = _env_float("REEL_TRIM_START_SECS", 2.0)
+    trim_end = _env_float("REEL_TRIM_END_SECS", 3.0)
+    min_out = max(3.5, _env_float("REEL_MIN_OUTPUT_SECS", 6.0))
+
+    in_path = Path(input_path)
+    out_path = Path(output_path)
+    total_dur, has_audio = probe_media_info(in_path)
+    if total_dur is None:
+        print(f"[reel_trim] Could not probe duration for {in_path.name}; passing through untrimmed.")
+        return in_path, False, "probe_failed_passthrough"
+    if total_dur <= min_out:
+        print(f"[reel_trim] Skipping trim ({total_dur:.2f}s <= {min_out:.2f}s floor): {in_path.name}")
+        return in_path, False, f"too_short_passthrough({total_dur:.2f}s)"
+
+    # Cap each side at 15% of total duration so short highlights keep the main play
+    cut_start = min(trim_start, total_dur * 0.15)
+    cut_end = min(trim_end, total_dur * 0.15)
+    out_dur = total_dur - cut_start - cut_end
+
+    # Ensure output never drops below REEL_MIN_OUTPUT_SECS
+    if out_dur < min_out:
+        max_total_cut = max(0.0, total_dur - min_out)
+        total_cut = cut_start + cut_end
+        if total_cut <= 0.05 or max_total_cut <= 0.05:
+            return in_path, False, f"min_floor_passthrough({total_dur:.2f}s)"
+        scale = max_total_cut / total_cut
+        cut_start *= scale
+        cut_end *= scale
+        out_dur = total_dur - cut_start - cut_end
+
+    if cut_start < 0.05 and cut_end < 0.05:
+        return in_path, False, "negligible_cut_passthrough"
+
+    ffmpeg_bin = find_ffmpeg()
+    in_place = in_path.resolve() == out_path.resolve()
+    target = out_path.with_name(f".{out_path.stem}_trim_tmp.mp4") if in_place else out_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        ffmpeg_bin, "-y",
+        "-ss", f"{cut_start:.3f}",
+        "-i", str(in_path),
+        "-t", f"{out_dur:.3f}",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "22",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+    ]
+    if has_audio:
+        cmd.extend(["-c:a", "aac", "-b:a", "128k"])
+    else:
+        cmd.append("-an")
+    cmd.append(str(target))
+
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if res.returncode != 0 or not target.exists() or target.stat().st_size <= 0:
+            err_tail = (res.stderr or "")[-200:].replace("\n", " ")
+            print(f"[reel_trim] WARN: FFmpeg trim failed (rc={res.returncode}): {err_tail}; falling back untrimmed.", file=sys.stderr)
+            target.unlink(missing_ok=True)
+            return in_path, False, f"ffmpeg_failed_fallback(rc={res.returncode})"
+
+        new_dur, _ = probe_media_info(target)
+        if new_dur is None or new_dur < max(1.0, min_out * 0.75):
+            print(f"[reel_trim] WARN: Trimmed output duration invalid ({new_dur}); falling back untrimmed.", file=sys.stderr)
+            target.unlink(missing_ok=True)
+            return in_path, False, f"bad_output_duration({new_dur})"
+
+        if in_place:
+            os.replace(target, out_path)
+            final_path = out_path
+        else:
+            final_path = target
+        note = f"trimmed(in={total_dur:.2f}s,start={cut_start:.2f}s,end={cut_end:.2f}s,out={new_dur:.2f}s,audio={'aac' if has_audio else 'none'})"
+        print(f"[reel_trim] {note} -> {final_path.name}")
+        return final_path, True, note
+    except Exception as exc:
+        print(f"[reel_trim] WARN: Trim exception ({exc}); falling back untrimmed.", file=sys.stderr)
+        target.unlink(missing_ok=True)
+        return in_path, False, f"exception_fallback({type(exc).__name__})"
+
+
 def yt_dlp_cmd() -> list[str]:
     found = shutil.which("yt-dlp")
     return [found] if found else [sys.executable, "-m", "yt_dlp"]
@@ -764,50 +920,64 @@ def main() -> int:
         print(f"[make_reel_overlay] SKIP_REASON=reel_too_long ({dur_ms / 1000:.1f}s > 180s cutoff)")
         return 0
 
-    credit = format_source_credit(eff_source_type, raw_credit)
-    entities_list = [e.strip() for e in (args.featured_entities or "").split(",") if e.strip()]
-    print(f"[make_reel_overlay] Generating headline & caption (Credit: {credit}, cat={args.reel_category or 'default'})")
-    copy = generate_overlay_copy(
-        topic,
-        credit,
-        reel_category=args.reel_category,
-        featured_entities=entities_list,
-        context_summary=args.context_summary,
-    )
-
-    overlay_png = render_overlay_png(
-        badge=str(copy.get("badge") or "CRICKET HIGHLIGHT"),
-        headline=str(copy.get("headline") or topic[:60]),
-        credit=credit,
-        dest=TEMP_OVERLAY_PNG,
-    )
-
-    composite_video(ffmpeg_bin, source_video, overlay_png, args.output, trim_seconds=trim_seconds)
-
-    cover_path = args.output.with_name(f"{args.output.stem}_cover.jpg")
-    saved_cover = extract_reel_cover_jpeg(ffmpeg_bin, args.output, cover_path, offset_s=2.2)
-
-    if used_meta and used_meta.get("id"):
-        mark_video_used(str(used_meta["id"]), {k: v for k, v in used_meta.items() if k != "id"})
-
-    args.caption_out.parent.mkdir(parents=True, exist_ok=True)
-    args.caption_out.write_text(copy["caption"], encoding="utf-8")
-
-    meta_payload = {
-        "badge": str(copy.get("badge") or "CRICKET HIGHLIGHT"),
-        "headline": str(copy.get("headline") or topic[:60]),
-        "audio_label": copy.get("audio_label"),
-        "poll_question_options": copy.get("poll_question_options"),
-        "cover_image_path": str(saved_cover) if saved_cover else None,
-        "credit": credit,
-    }
-    meta_path = args.output.with_suffix(".meta.json")
-    meta_path.write_text(json.dumps(meta_payload, indent=2, ensure_ascii=False), encoding="utf-8")
-
+    # Trim start & end cleanly before overlay/upload (safe 15%/side cap, 6s floor, fallback untrimmed)
+    temp_trimmed: Path | None = None
     try:
-        TEMP_OVERLAY_PNG.unlink(missing_ok=True)
-    except Exception:
-        pass
+        trimmed_candidate = args.output.with_name(f"{args.output.stem}_trimmed_tmp.mp4")
+        effective_source, was_trimmed, trim_note = trim_reel_video(source_video, trimmed_candidate)
+        if was_trimmed:
+            temp_trimmed = effective_source
+
+        credit = format_source_credit(eff_source_type, raw_credit)
+        entities_list = [e.strip() for e in (args.featured_entities or "").split(",") if e.strip()]
+        print(f"[make_reel_overlay] Generating headline & caption (Credit: {credit}, cat={args.reel_category or 'default'}, {trim_note})")
+        copy = generate_overlay_copy(
+            topic,
+            credit,
+            reel_category=args.reel_category,
+            featured_entities=entities_list,
+            context_summary=args.context_summary,
+        )
+
+        overlay_png = render_overlay_png(
+            badge=str(copy.get("badge") or "CRICKET HIGHLIGHT"),
+            headline=str(copy.get("headline") or topic[:60]),
+            credit=credit,
+            dest=TEMP_OVERLAY_PNG,
+        )
+
+        composite_video(ffmpeg_bin, effective_source, overlay_png, args.output, trim_seconds=trim_seconds)
+
+        cover_path = args.output.with_name(f"{args.output.stem}_cover.jpg")
+        saved_cover = extract_reel_cover_jpeg(ffmpeg_bin, args.output, cover_path, offset_s=2.2)
+
+        if used_meta and used_meta.get("id"):
+            mark_video_used(str(used_meta["id"]), {k: v for k, v in used_meta.items() if k != "id"})
+
+        args.caption_out.parent.mkdir(parents=True, exist_ok=True)
+        args.caption_out.write_text(copy["caption"], encoding="utf-8")
+
+        meta_payload = {
+            "badge": str(copy.get("badge") or "CRICKET HIGHLIGHT"),
+            "headline": str(copy.get("headline") or topic[:60]),
+            "audio_label": copy.get("audio_label"),
+            "poll_question_options": copy.get("poll_question_options"),
+            "cover_image_path": str(saved_cover) if saved_cover else None,
+            "credit": credit,
+            "trim_note": trim_note,
+        }
+        meta_path = args.output.with_suffix(".meta.json")
+        meta_path.write_text(json.dumps(meta_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    finally:
+        if temp_trimmed is not None:
+            try:
+                temp_trimmed.unlink(missing_ok=True)
+            except Exception:
+                pass
+        try:
+            TEMP_OVERLAY_PNG.unlink(missing_ok=True)
+        except Exception:
+            pass
 
     print(f"[make_reel_overlay] Saved overlay video -> {args.output}")
     print(f"[make_reel_overlay] Saved caption txt   -> {args.caption_out}")

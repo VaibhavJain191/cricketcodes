@@ -45,6 +45,7 @@ load_dotenv(ROOT_DIR / ".env")
 try:
     from pipeline.dedup import (
         append_publish_log,
+        compute_image_dhash,
         is_duplicate_story,
         is_throwback_or_old_news,
         is_within_max_age,
@@ -75,6 +76,7 @@ try:
 except ImportError:
     from dedup import (
         append_publish_log,
+        compute_image_dhash,
         is_duplicate_story,
         is_throwback_or_old_news,
         is_within_max_age,
@@ -779,10 +781,11 @@ def run_cycle(*, max_age_hours: int, max_items: int, publish: bool, dry_run: boo
                             importance_score=imp_score,
                         )
                         tg_status = str(tg_res.get("status") or "telegram_skipped")
+                trend_hashes = [h for h in [compute_image_dhash(out_png)] if h] if out_png.exists() else []
                 append_publish_log({
                     "shortcode": cand["id"],
                     "type": f"trending_{cand['kind']}",
-                    "media_kind": "post",
+                    "media_kind": "trending_post",
                     "importance_score": imp_score,
                     "media_id": media_id,
                     "permalink": permalink if media_id else None,
@@ -790,9 +793,12 @@ def run_cycle(*, max_age_hours: int, max_items: int, publish: bool, dry_run: boo
                     "status": pub_status,
                     "url": cand["url"],
                     "owner": cand["source"],
+                    "source_handle": formatted_source,
+                    "published_at": datetime.now(timezone.utc).isoformat(),
                     "subject_name": str(meta.get("subject_name") or verdict["subject_name"]),
                     "headline": str(meta.get("headline") or verdict["headline_summary"]),
                     "caption_excerpt": str(cand["text"] or "")[:240],
+                    "visual_hashes": trend_hashes,
                 })
 
             _mark_candidate_seen(cand, pub_status, verdict["reason"], media_id=media_id)
@@ -803,6 +809,9 @@ def run_cycle(*, max_age_hours: int, max_items: int, publish: bool, dry_run: boo
                     subject=str(meta.get("subject_name") or verdict["subject_name"]),
                     summary=cand["text"][:240],
                     source=cand["source"],
+                    source_handle=formatted_source,
+                    media_kind="trending_post",
+                    visual_hashes=trend_hashes if publish else [],
                     ref_id=cand["id"],
                 )
             processed += 1
