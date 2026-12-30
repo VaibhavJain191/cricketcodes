@@ -288,6 +288,13 @@ def run_cycle(*, max_age_hours: int, publish: bool, dry_run: bool, max_items: in
             m_meta = POST_META_RE.search(output)
             meta = json.loads(m_meta.group(1)) if m_meta else {}
 
+            if skip_reason == "insufficient_source_facts":
+                pub_status = "skipped_insufficient_source_facts"
+                print(f"[watch_web_news] SKIP_INSUFFICIENT_SOURCE_FACTS: {it['title']} -> marking seen.")
+                save_used_url(it["url"], {"title": it["title"], "status": pub_status, "ig_media_id": None})
+                append_publish_log({"shortcode": f"rss_{it['slug']}", "type": "rss_post", "media_kind": "post", "importance_score": imp_score, "media_id": None, "status": pub_status, "url": it["url"]})
+                continue
+
             if skip_reason == "no_fresh_photo" or photo_source == "none":
                 pub_status = "skipped_no_fresh_photo"
                 print(f"[watch_web_news] SKIP (no fresh photo): {it['title']} -> marking seen.")

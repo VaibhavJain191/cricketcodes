@@ -240,14 +240,17 @@ def format_source_credit(source_type: str, raw_source: str) -> str:
                 if parts and parts[0].lower() not in _X_RESERVED_PATHS:
                     handle = re.sub(r"[^A-Za-z0-9_]", "", parts[0])
                     if handle:
-                        return f"@{handle}"
+                        return f"{handle} (X)"
                 return "X"
             # Non-X article URL -> clean outlet name without @
             return _domain_to_outlet(raw)
 
-        cleaned = re.sub(r"^@+", "", raw.strip()).strip()
+        # Keep idempotent if already formatted as "Handle (X)"
+        cleaned = re.sub(r"\s*\(X\)\s*$", "", raw.strip(), flags=re.IGNORECASE).strip()
+        cleaned = re.sub(r"^X:\s*", "", cleaned, flags=re.IGNORECASE).strip()
+        cleaned = re.sub(r"^@+", "", cleaned).strip()
         if cleaned and " " not in cleaned and re.match(r"^[A-Za-z0-9_]{1,15}$", cleaned):
-            return f"@{cleaned}"
+            return f"{cleaned} (X)"
         return _domain_to_outlet(cleaned)
 
     return _domain_to_outlet(raw)
@@ -620,6 +623,7 @@ CAPTION / STORY:
 {story_text}
 
 CAPTION RULES (CRITICAL — 2026 REACH & SENDABILITY, ZERO HIDDEN TEXT):
+- STRICT ANTI-HALLUCINATION: Use ONLY facts explicitly stated in the provided source text (and attached image text, if any). Do NOT invent quotes, rapid-fire questions, dismissal claims, opponents, scores, or extra anecdotes. If the source text does not contain a clear, self-contained verifiable cricket fact, return "skip": true and "skip_reason": "insufficient_source_facts".
 - Line 1 (<= 125 chars, shown before ...more): Lead immediately with the searchable player/team/franchise/board/match name plus a sharp hook, stat, or clear match context. NO filler openers ("Breaking update:", "Huge news:") or emoji walls.
 - Lines 2-3: 1-2 concise factual context lines (strictly sourced — ZERO invented stats or numbers) explaining why the story matters.
 - Engagement / Send trigger line: ONE natural question, debate prompt, or "Send this to a friend who..." line tied directly to the story (NO clickbait or "double-tap if you agree" bait). If poll_question_options is non-null, this question MUST directly match those options.
@@ -628,6 +632,8 @@ CAPTION RULES (CRITICAL — 2026 REACH & SENDABILITY, ZERO HIDDEN TEXT):
 
 Return JSON ONLY with exact keys:
 {{
+  "skip": false,
+  "skip_reason": "",
   "extracted_image_text": "exact text read from the attached source image (empty string if no image)",
   "subject_name": "exact full name of the primary player/person featured (e.g. 'Ollie Pope')",
   "tag": "2-word broadcast badge e.g. TEST CRICKET",
@@ -2234,6 +2240,23 @@ def main() -> int:
     else:
         print(f"[make_post] Generating post copy for source: {source_name}")
         copy = generate_post_copy(story_text, source_name, image_bytes=img_bytes, image_mime_type=img_mime)
+
+    if bool(copy.get("skip", False)):
+        s_reason = str(copy.get("skip_reason") or "insufficient_source_facts").strip()
+        print(f"[make_post] SKIP_REASON=insufficient_source_facts ({s_reason})")
+        meta_payload = {
+            "subject_name": str(copy.get("subject_name") or ""),
+            "headline": str(copy.get("headline") or ""),
+            "photo_source": "none",
+            "skip_reason": "insufficient_source_facts",
+            "skip_detail": s_reason,
+            "source_url": "",
+        }
+        print(f"[make_post] POST_META_JSON={json.dumps(meta_payload, ensure_ascii=False)}")
+        sidecar_path = args.output.with_suffix(".meta.json")
+        sidecar_path.parent.mkdir(parents=True, exist_ok=True)
+        sidecar_path.write_text(json.dumps(meta_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        return 0
 
     if copy.get("extracted_image_text"):
         print(f"[make_post] Vision extracted text: {copy['extracted_image_text']}")

@@ -390,6 +390,50 @@ def fetch_ig_hashtag_candidates(hashtags: list[str], *, max_age_hours: int) -> l
 # Source 2: X / Twitter Trends via Serper.dev /search (tbs="qdr:d")
 # ---------------------------------------------------------------------------
 
+# Trusted cricket / news X handles allowed when TRENDING_ALLOW_UNVERIFIED_X=false (default)
+TRUSTED_X_HANDLES = {
+    "cricbuzz", "espncricinfo", "cricinfo", "icc", "bcci", "starsportsindia",
+    "foxcricket", "skycricket", "skysportscricket", "cricketcomau", "blackcaps",
+    "englandcricket", "proteasmencsa", "pcb", "srilankacricket", "wisdencricket",
+    "wisden", "cricketaus", "ipl", "cricketworldcup", "bbcsport", "reuters",
+    "crictracker", "sportstarweb", "ndtvsports", "theguardian",
+}
+MIN_X_SNIPPET_CHARS = 80
+
+
+def _is_trusted_x_handle(handle: str) -> bool:
+    clean = re.sub(r"^@+", "", (handle or "").strip()).lower()
+    if not clean:
+        return False
+    extra = {
+        h.strip().lstrip("@").lower()
+        for h in (os.getenv("TRENDING_TRUSTED_X_HANDLES") or "").split(",")
+        if h.strip()
+    }
+    return clean in (TRUSTED_X_HANDLES | extra)
+
+
+def _clean_source_snippet(text: str) -> str:
+    """Strip URLs, hashtags, @mentions, and X/Twitter search boilerplate before length checks."""
+    s = text or ""
+    s = re.sub(r"https?://\S+", " ", s)
+    s = re.sub(r"@[A-Za-z0-9_]+", " ", s)
+    s = re.sub(r"#[A-Za-z0-9_]+", " ", s)
+    s = re.sub(r"\bon\s+x\s*:\s*", " ", s, flags=re.I)
+    s = re.sub(r"\bX\s*\(formerly\s+Twitter\)", " ", s, flags=re.I)
+    s = re.sub(r"\s*[-|]\s*(?:X|Twitter)\s*$", "", s, flags=re.I)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _is_truncated_snippet(cleaned: str) -> bool:
+    if not cleaned:
+        return True
+    if cleaned.endswith(("...", "…")) and len(cleaned) < 120:
+        return True
+    return False
+
+
 def fetch_x_trend_candidates(x_queries: list[str], player_watch: list[str], *, max_age_hours: int = 6) -> list[dict[str, Any]]:
     api_key = (os.getenv("SERPER_API_KEY") or "").strip()
     if not api_key:
@@ -445,12 +489,23 @@ def fetch_x_trend_candidates(x_queries: list[str], player_watch: list[str], *, m
                 continue
             if not ("x.com/" in link.lower() or "twitter.com/" in link.lower()):
                 continue
-            # Extract handle cleanly if present
+            # Extract handle cleanly and enforce trusted X handle allowlist by default
             m_handle = re.search(r"(?:x|twitter)\.com/([A-Za-z0-9_]+)", link, flags=re.I)
-            handle = f"@{m_handle.group(1)}" if m_handle else "@x"
-            combined = f"{title}\n{snippet}".strip()
-            if len(combined) < 25:
+            raw_handle = m_handle.group(1) if m_handle else ""
+            allow_unverified = (os.getenv("TRENDING_ALLOW_UNVERIFIED_X", "false").strip().lower() in {"1", "true", "yes", "on"})
+            if not allow_unverified and not _is_trusted_x_handle(raw_handle):
+                print(f"[watch_trending] SKIP_UNVERIFIED_X_HANDLE: @{raw_handle or 'unknown'} ({link})")
                 continue
+
+            combined = f"{title}\n{snippet}".strip()
+            cleaned_snip = _clean_source_snippet(snippet or combined)
+            if len(cleaned_snip) < MIN_X_SNIPPET_CHARS or _is_truncated_snippet(cleaned_snip):
+                print(
+                    f"[watch_trending] SKIP_SHORT_SOURCE_TEXT: @{raw_handle or 'unknown'} "
+                    f"(clean_len={len(cleaned_snip)}<{MIN_X_SNIPPET_CHARS} or truncated) — {link}"
+                )
+                continue
+
             now_utc = datetime.now(timezone.utc)
             pub_dt = _parse_serper_date(hit.get("date"), now_utc=now_utc)
             ok_age, age_reason = is_within_max_age(pub_dt, max_age_hours, now_utc=now_utc)
@@ -464,7 +519,8 @@ def fetch_x_trend_candidates(x_queries: list[str], player_watch: list[str], *, m
                 "kind": "x_trend",
                 "id": f"x_{slug}",
                 "url": link,
-                "source": handle,
+                "source": raw_handle or "X",
+                "source_platform": "x",
                 "text": combined,
                 "title": title or snippet[:120],
                 "source_image": "",
@@ -716,12 +772,12 @@ def run_cycle(*, max_age_hours: int, max_items: int, publish: bool, dry_run: boo
             POSTS_DIR.mkdir(parents=True, exist_ok=True)
             out_png = POSTS_DIR / f"trend_{cand['id']}.png"
             out_txt = POSTS_DIR / f"trend_{cand['id']}.txt"
-            if cand["kind"] == "ig_hashtag":
+            if cand["kind"] == "ig_hashtag" or cand.get("source_platform") == "ig":
                 src_type = "ig"
                 formatted_source = format_source_credit("ig", cand["source"])
             else:
                 url_lower = str(cand.get("url") or "").lower()
-                if "x.com/" in url_lower or "twitter.com/" in url_lower:
+                if cand.get("source_platform") == "x" or "x.com/" in url_lower or "twitter.com/" in url_lower:
                     src_type = "x"
                     formatted_source = format_source_credit("x", cand["source"] or cand["url"])
                 else:
@@ -752,6 +808,20 @@ def run_cycle(*, max_age_hours: int, max_items: int, publish: bool, dry_run: boo
             skip_reason = m_skip.group(1) if m_skip else ""
             m_meta = POST_META_RE.search(output)
             meta = json.loads(m_meta.group(1)) if m_meta else {}
+
+            if skip_reason == "insufficient_source_facts":
+                pub_status = "skipped_insufficient_source_facts"
+                print(f"[watch_trending] SKIP_INSUFFICIENT_SOURCE_FACTS: {cand['id']} -> marking seen.")
+                _mark_candidate_seen(cand, pub_status, "insufficient_source_facts", media_id=None)
+                append_publish_log({
+                    "shortcode": cand["id"],
+                    "type": f"trending_{cand['kind']}",
+                    "media_id": None,
+                    "status": pub_status,
+                    "url": cand["url"],
+                    "owner": formatted_source,
+                })
+                continue
 
             if skip_reason == "no_fresh_photo" or photo_source == "none":
                 pub_status = "skipped_no_fresh_photo"

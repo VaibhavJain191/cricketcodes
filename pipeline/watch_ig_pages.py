@@ -424,6 +424,21 @@ def run_posts_group(
         m_meta = POST_META_RE.search(output)
         meta = json.loads(m_meta.group(1)) if m_meta else {}
 
+        if skip_reason == "insufficient_source_facts":
+            pub_status = "skipped_insufficient_source_facts"
+            print(f"[watch_ig] SKIP_INSUFFICIENT_SOURCE_FACTS: {sc} ({credit}) -> marking seen.")
+            save_used_ig_post(sc, {
+                "type": "post", "group": group, "provider": winner, "owner": credit,
+                "published_at": it["_dt"].isoformat(), "published_ist": pub_ist, "url": ig_url,
+                "photo_source": "none", "publish_status": pub_status, "ig_media_id": None,
+            })
+            append_publish_log({
+                "shortcode": sc, "type": "post", "media_kind": "post", "importance_score": imp_score,
+                "group": group, "provider": winner, "media_id": None, "status": pub_status,
+                "owner": credit, "url": ig_url,
+            })
+            continue
+
         if skip_reason == "no_fresh_photo" or photo_source == "none":
             pub_status = "skipped_no_fresh_photo"
             print(f"[watch_ig] SKIP (no fresh photo): {sc} ({credit}) -> marking seen.")
